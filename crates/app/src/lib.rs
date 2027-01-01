@@ -1,0 +1,1062 @@
+use andflix_core::model::*;
+use andflix_core::{loklok::LokLokClient, moviebox, proxy, storage::mask_email, Store};
+use slint::{Image, ModelRc, SharedPixelBuffer, SharedString, Timer, VecModel};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
+
+slint::include_modules!();
+
+enum Event {
+    Catalog(Provider, Result<Catalog, ApiError>),
+    Search(Provider, String, Result<Vec<Item>, ApiError>),
+    Popular(Provider, Result<Vec<Item>, ApiError>),
+    Detail(Result<Box<Detail>, ApiError>),
+    PlayReady(Result<Box<PlayInfo>, ApiError>),
+    Login(Result<String, ApiError>),
+    Poster(String, Option<(u32, u32, Vec<u8>)>),
+    SourceStatus(String),
+}
+
+struct State {
+    store: Store,
+    lok: Arc<LokLokClient>,
+    provider: Provider,
+    catalogs: HashMap<Provider, Catalog>,
+    hero_index: usize,
+    search_items: Vec<Item>,
+    popular_items: Vec<Item>,
+    detail: Option<Detail>,
+    prev_page: i32,
+    play_item: Option<Item>,
+    play_episode: Option<Episode>,
+    play_info: Option<PlayInfo>,
+    posters: HashMap<String, Image>,
+    poster_pending: HashSet<String>,
+    tx: mpsc::Sender<Event>,
+}
+
+impl State {
+    fn card(&mut self, item: &Item) -> CardData {
+        self.card_progress(item, 0.0, "")
+    }
+    fn card_progress(&mut self, item: &Item, progress: f32, ep_label: &str) -> CardData {
+        let poster = self.poster_image(&item.poster, 304);
+        CardData {
+            title: item.title.clone().into(),
+            year: item.year.clone().into(),
+            tag: item.type_label.clone().into(),
+            rating: if item.rating > 0.0 { format!("{:.1}", item.rating).into() } else { "".into() },
+            poster,
+            provider: if item.provider == Provider::MovieBox { 0 } else { 1 },
+            id: item.id.clone().into(),
+            category: item.category as i32,
+            progress,
+            episode_label: ep_label.to_string().into(),
+        }
+    }
+    fn poster_image(&mut self, url: &str, width: u32) -> Image {
+        if url.is_empty() {
+            return Image::default();
+        }
+        let key = format!("{url}@{width}");
+        if let Some(img) = self.posters.get(&key) {
+            return img.clone();
+        }
+        if !self.poster_pending.contains(&key) {
+            self.poster_pending.insert(key.clone());
+            poster_queue().send((key.clone(), url.to_string(), width, self.tx.clone())).ok();
+        }
+        Image::default()
+    }
+    fn sections_model(&mut self, sections: &[Section]) -> ModelRc<SectionData> {
+        let mut out = Vec::new();
+        for sec in sections {
+            let cards: Vec<CardData> = sec.items.iter().map(|i| self.card(i)).collect();
+            out.push(SectionData {
+                title: sec.title.clone().into(),
+                cards: ModelRc::new(VecModel::from(cards)),
+            });
+        }
+        ModelRc::new(VecModel::from(out))
+    }
+}
+
+fn poster_queue() -> &'static mpsc::Sender<(String, String, u32, mpsc::Sender<Event>)> {
+    static QUEUE: std::sync::OnceLock<mpsc::Sender<(String, String, u32, mpsc::Sender<Event>)>> =
+        std::sync::OnceLock::new();
+    QUEUE.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<(String, String, u32, mpsc::Sender<Event>)>();
+        let rx = Arc::new(Mutex::new(rx));
+        for _ in 0..6 {
+            let rx = rx.clone();
+            std::thread::spawn(move || loop {
+                let job = { rx.lock().unwrap().recv() };
+                match job {
+                    Ok((key, url, width, reply)) => {
+                        let result = fetch_poster(&url, width);
+                        let _ = reply.send(Event::Poster(key, result));
+                    }
+                    Err(_) => break,
+                }
+            });
+        }
+        tx
+    })
+}
+
+fn fetch_poster(url: &str, width: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let cache_dir = andflix_core::storage::data_dir().join("posters");
+    let _ = std::fs::create_dir_all(&cache_dir);
+    let hash = {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        url.hash(&mut h);
+        format!("{:x}", h.finish())
+    };
+    let cache_path = cache_dir.join(format!("{hash}.img"));
+    let bytes = if let Ok(b) = std::fs::read(&cache_path) {
+        b
+    } else {
+        let mut headers = HashMap::new();
+        headers.insert("User-Agent".into(), andflix_core::http::UA.into());
+        headers.insert(
+            "Referer".into(),
+            if url.contains("netpop") { "https://www.loklok.fun/".into() } else { "https://moviebox.ph/".into() },
+        );
+        let (b, _, status) = andflix_core::http::fetch_bytes(url, &headers, 30).ok()?;
+        if status >= 400 || b.len() < 100 {
+            return None;
+        }
+        let _ = std::fs::write(&cache_path, &b);
+        b
+    };
+    let img = match image::load_from_memory(&bytes) {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("[poster] decode gagal {url}: {e}");
+            return None;
+        }
+    };
+    let img = if img.width() > width {
+        img.thumbnail(width, width * 3)
+    } else {
+        img
+    };
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Some((w, h, rgba.into_raw()))
+}
+
+fn refresh_home(ui: &MainWindow, st: &mut State) {
+    ui.set_provider(if st.provider == Provider::MovieBox { 0 } else { 1 });
+    if let Some(cat) = st.catalogs.get(&st.provider).cloned() {
+        let hero_items = cat.hero.clone();
+        if !hero_items.is_empty() {
+            let idx = st.hero_index % hero_items.len();
+            let hero = &hero_items[idx];
+            ui.set_hero_title(hero.title.clone().into());
+            ui.set_hero_meta(
+                format!(
+                    "{} · {}",
+                    hero.year,
+                    if hero.duration_secs > 0 {
+                        format!("{} mnt", hero.duration_secs / 60)
+                    } else {
+                        hero.genres.join(", ")
+                    }
+                )
+                .into(),
+            );
+            ui.set_hero_desc(hero.description.clone().into());
+            ui.set_hero_rating(if hero.rating > 0.0 { format!("{:.1}", hero.rating).into() } else { "".into() });
+            ui.set_hero_tag(hero.type_label.clone().into());
+            ui.set_hero_index(idx as i32);
+            ui.set_hero_count(hero_items.len() as i32);
+            let img = st.poster_image(if hero.backdrop.is_empty() { &hero.poster } else { &hero.backdrop }, 1280);
+            ui.set_hero_image(img);
+        }
+        // Lanjutkan Menonton + Daftar Saya di atas katalog
+        let mut sections: Vec<Section> = Vec::new();
+        let cont = st.store.continue_watching();
+        if !cont.is_empty() {
+            sections.push(Section {
+                title: "Lanjutkan Menonton".into(),
+                items: cont.iter().map(|h| h.item.clone()).collect(),
+            });
+        }
+        if !st.store.favorites.is_empty() {
+            sections.push(Section {
+                title: "Daftar Saya".into(),
+                items: st.store.favorites.iter().take(20).cloned().collect(),
+            });
+        }
+        sections.extend(cat.sections.iter().cloned());
+        let model = st.sections_model(&sections);
+        ui.set_sections(model);
+    }
+}
+
+fn refresh_library(ui: &MainWindow, st: &mut State) {
+    let mut sections: Vec<SectionData> = Vec::new();
+    let cont = st.store.continue_watching();
+    if !cont.is_empty() {
+        let cards: Vec<CardData> = cont
+            .iter()
+            .map(|h| {
+                let p = if h.duration_secs > 0 {
+                    (h.position_secs as f32 / h.duration_secs as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                st.card_progress(&h.item, p, &h.episode_label)
+            })
+            .collect();
+        sections.push(SectionData { title: "Lanjutkan Menonton".into(), cards: ModelRc::new(VecModel::from(cards)) });
+    }
+    if !st.store.favorites.is_empty() {
+        let cards: Vec<CardData> = st.store.favorites.clone().iter().map(|i| st.card(i)).collect();
+        sections.push(SectionData { title: "Daftar Saya".into(), cards: ModelRc::new(VecModel::from(cards)) });
+    }
+    if !st.store.history.is_empty() {
+        let cards: Vec<CardData> = st
+            .store
+            .history
+            .clone()
+            .iter()
+            .map(|h| st.card_progress(&h.item, 0.0, &h.episode_label))
+            .collect();
+        sections.push(SectionData { title: "Riwayat".into(), cards: ModelRc::new(VecModel::from(cards)) });
+    }
+    ui.set_library_sections(ModelRc::new(VecModel::from(sections)));
+}
+
+fn refresh_account(ui: &MainWindow, st: &State) {
+    let logged = st.lok.logged_in();
+    ui.set_logged_in(logged);
+    ui.set_account_status(
+        if logged {
+            format!(
+                "Terhubung sebagai {}. Katalog, detail, dan playback LokLok aktif.",
+                st.store.loklok_email_masked.clone().unwrap_or_else(|| "akun LokLok".into())
+            )
+        } else {
+            "Belum ada akun tersambung. Katalog LokLok bisa dijelajahi sebagai tamu; playback wajib login.".into()
+        }
+        .into(),
+    );
+}
+
+fn load_catalog(ui: &MainWindow, st: &mut State, force: bool) {
+    if !force && st.catalogs.contains_key(&st.provider) {
+        refresh_home(ui, st);
+        return;
+    }
+    ui.set_loading(true);
+    ui.set_error("".into());
+    let tx = st.tx.clone();
+    let provider = st.provider;
+    let lok = st.lok.clone();
+    std::thread::spawn(move || {
+        let result = match provider {
+            Provider::MovieBox => moviebox::catalog(),
+            Provider::LokLok => lok.catalog(),
+        };
+        let _ = tx.send(Event::Catalog(provider, result));
+    });
+}
+
+fn open_detail(ui: &MainWindow, st: &mut State, item: Item) {
+    st.prev_page = ui.get_page();
+    ui.set_page(5);
+    ui.set_loading(true);
+    ui.set_detail_title(item.title.clone().into());
+    ui.set_detail_provider(item.provider.label().into());
+    ui.set_detail_tag(item.type_label.clone().into());
+    ui.set_detail_rating(if item.rating > 0.0 { format!("{:.1}", item.rating).into() } else { "".into() });
+    ui.set_detail_meta(format!("{} · {}", item.year, item.genres.join(", ")).into());
+    ui.set_detail_desc(item.description.clone().into());
+    ui.set_detail_is_fav(st.store.is_favorite(&item));
+    let img = st.poster_image(if item.backdrop.is_empty() { &item.poster } else { &item.backdrop }, 1280);
+    ui.set_detail_backdrop(img);
+    ui.set_detail_episodes(ModelRc::new(VecModel::from(Vec::<EpisodeData>::new())));
+    ui.set_detail_facts(ModelRc::new(VecModel::from(Vec::<FactData>::new())));
+    ui.set_detail_recs(ModelRc::new(VecModel::from(Vec::<CardData>::new())));
+    let tx = st.tx.clone();
+    let lok = st.lok.clone();
+    std::thread::spawn(move || {
+        let result = match item.provider {
+            Provider::MovieBox => moviebox::detail(&item.id),
+            Provider::LokLok => lok.detail(&item.id, item.category),
+        }
+        .map(Box::new);
+        let _ = tx.send(Event::Detail(result));
+    });
+}
+
+fn start_play(ui: &MainWindow, st: &mut State, episode: Option<Episode>) {
+    let Some(detail) = st.detail.clone() else { return };
+    let item = detail.item.clone();
+    st.play_item = Some(item.clone());
+    st.play_episode = episode.clone();
+    st.play_info = None;
+    ui.set_page(6);
+    ui.set_loading(true);
+    ui.set_player_status("Menyiapkan stream asli dari provider…".into());
+    let ep_label = episode
+        .as_ref()
+        .map(|e| {
+            if item.category == 1 {
+                format!("S{} E{}", e.season, e.number)
+            } else {
+                String::new()
+            }
+        })
+        .unwrap_or_default();
+    ui.set_player_title(
+        if ep_label.is_empty() { item.title.clone() } else { format!("{} — {}", item.title, ep_label) }.into(),
+    );
+    ui.set_player_info(format!("{} · {}", item.provider.label(), item.year).into());
+    ui.set_player_preview(false);
+    let img = st.poster_image(if item.backdrop.is_empty() { &item.poster } else { &item.backdrop }, 1280);
+    ui.set_player_backdrop(img);
+    // pilihan kualitas
+    let qualities: Vec<SharedString> = match item.provider {
+        Provider::LokLok => {
+            let defs = episode.as_ref().map(|e| e.definitions.clone()).unwrap_or_default();
+            if defs.is_empty() {
+                vec!["HD (GROOT_HD)".into(), "FD (GROOT_FD)".into()]
+            } else {
+                defs.iter()
+                    .map(|(code, label)| {
+                        if label.is_empty() { code.clone().into() } else { format!("{label} ({code})").into() }
+                    })
+                    .collect()
+            }
+        }
+        Provider::MovieBox => vec!["Otomatis (representasi DASH)".into()],
+    };
+    ui.set_player_qualities(ModelRc::new(VecModel::from(qualities)));
+    ui.set_player_quality_index(0);
+    ui.set_player_subtitles(ModelRc::new(VecModel::from(vec![SharedString::from("Memuat…")])));
+    ui.set_player_subtitle_index(0);
+
+    let tx = st.tx.clone();
+    let lok = st.lok.clone();
+    let quality_pref = st.store.prefs.quality.clone();
+    std::thread::spawn(move || {
+        let result = match item.provider {
+            Provider::MovieBox => {
+                let (se, ep) = episode.as_ref().map(|e| (e.season, e.number)).unwrap_or((0, 0));
+                moviebox::play(&item.id, se, ep)
+            }
+            Provider::LokLok => {
+                let ep_id = episode.as_ref().map(|e| e.id.clone()).unwrap_or_default();
+                let def = episode
+                    .as_ref()
+                    .and_then(|e| e.definitions.first().map(|(c, _)| c.clone()))
+                    .unwrap_or(quality_pref);
+                lok.play(&item.id, item.category, &ep_id, &def)
+            }
+        }
+        .map(Box::new);
+        let _ = tx.send(Event::PlayReady(result));
+    });
+}
+
+fn launch_player(url: &str, subtitle_url: Option<&str>, title: &str) -> Result<String, String> {
+    #[cfg(target_os = "android")]
+    {
+        let _ = (subtitle_url, title);
+        return crate::android_player::open_external(url, title);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        // utamakan mpv, fallback ffplay
+        if which("mpv") {
+            let mut cmd = std::process::Command::new("mpv");
+            cmd.arg(format!("--force-media-title={title}"));
+            if let Some(sub) = subtitle_url {
+                cmd.arg(format!("--sub-file={sub}"));
+            }
+            cmd.arg(url);
+            cmd.spawn().map_err(|e| format!("Gagal menjalankan mpv: {e}"))?;
+            return Ok("Memutar dengan mpv. Kontrol ada di jendela mpv.".into());
+        }
+        if which("ffplay") {
+            let mut cmd = std::process::Command::new("ffplay");
+            cmd.args(["-autoexit", "-window_title", title]);
+            if let Some(sub) = subtitle_url {
+                cmd.args(["-vf", &format!("subtitles='{sub}'")]);
+            }
+            cmd.arg(url);
+            cmd.spawn().map_err(|e| format!("Gagal menjalankan ffplay: {e}"))?;
+            return Ok("Memutar dengan ffplay. Kontrol ada di jendela ffplay.".into());
+        }
+        Err("Player native tidak ditemukan. Pasang mpv (disarankan) atau ffmpeg/ffplay, lalu coba lagi.".into())
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn which(name: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).any(|p| p.join(name).is_file()))
+        .unwrap_or(false)
+}
+
+pub fn run() {
+    let ui = MainWindow::new().expect("buat jendela utama");
+    let store = Store::load();
+    let provider = if store.prefs.provider == "loklok" { Provider::LokLok } else { Provider::MovieBox };
+    let lok = Arc::new(LokLokClient::new(store.device_id.clone(), store.loklok_token.clone()));
+    let (tx, rx) = mpsc::channel::<Event>();
+    let rx = Arc::new(Mutex::new(rx));
+    let state = Rc::new(RefCell::new(State {
+        store,
+        lok,
+        provider,
+        catalogs: HashMap::new(),
+        hero_index: 0,
+        search_items: vec![],
+        popular_items: vec![],
+        detail: None,
+        prev_page: 0,
+        play_item: None,
+        play_episode: None,
+        play_info: None,
+        posters: HashMap::new(),
+        poster_pending: HashSet::new(),
+        tx,
+    }));
+
+    {
+        let st = state.borrow();
+        ui.set_autoplay_next(st.store.prefs.autoplay_next);
+        ui.set_remember_position(st.store.prefs.remember_position);
+        ui.set_quality_index(if st.store.prefs.quality == "GROOT_FD" { 1 } else { 0 });
+        ui.set_subtitle_index(match st.store.prefs.subtitle_lang.as_str() {
+            "en" => 1,
+            "off" => 2,
+            _ => 0,
+        });
+        refresh_account(&ui, &st);
+    }
+    load_catalog(&ui, &mut state.borrow_mut(), false);
+
+    // ---- callbacks ----
+    let weak = ui.as_weak();
+    let st = state.clone();
+    ui.on_nav(move |page| {
+        let ui = weak.unwrap();
+        ui.set_page(page);
+        ui.set_error("".into());
+        let mut st = st.borrow_mut();
+        match page {
+            0 => load_catalog(&ui, &mut st, false),
+            2 => {
+                ui.set_loading(true);
+                let tx = st.tx.clone();
+                let provider = st.provider;
+                let lok = st.lok.clone();
+                std::thread::spawn(move || {
+                    let result = match provider {
+                        Provider::MovieBox => moviebox::popular(),
+                        Provider::LokLok => lok.popular(),
+                    };
+                    let _ = tx.send(Event::Popular(provider, result));
+                });
+            }
+            3 => refresh_library(&ui, &mut st),
+            4 => {
+                refresh_account(&ui, &st);
+                let tx = st.tx.clone();
+                let lok_logged = st.lok.logged_in();
+                std::thread::spawn(move || {
+                    let mb = if moviebox::health() { "MovieBox: terhubung" } else { "MovieBox: tidak terjangkau" };
+                    let lok = if lok_logged { "LokLok: akun tersambung" } else { "LokLok: mode tamu (playback wajib login)" };
+                    let _ = tx.send(Event::SourceStatus(format!("{mb}\n{lok}")));
+                });
+            }
+            _ => {}
+        }
+    });
+
+    let weak = ui.as_weak();
+    let st = state.clone();
+    ui.on_switch_provider(move |p| {
+        let ui = weak.unwrap();
+        let mut st = st.borrow_mut();
+        st.provider = if p == 1 { Provider::LokLok } else { Provider::MovieBox };
+        st.hero_index = 0;
+        st.store.prefs.provider = st.provider.key().into();
+        st.store.save();
+        if ui.get_page() == 0 {
+            load_catalog(&ui, &mut st, false);
+        } else {
+            ui.set_provider(p);
+        }
+    });
+
+    let weak = ui.as_weak();
+    let st = state.clone();
+    ui.on_hero_open(move || {
+        let ui = weak.unwrap();
+        let mut st = st.borrow_mut();
+        if let Some(cat) = st.catalogs.get(&st.provider) {
+            if !cat.hero.is_empty() {
+                let item = cat.hero[st.hero_index % cat.hero.len()].clone();
+                open_detail(&ui, &mut st, item);
+            }
+        }
+    });
+
+    let weak = ui.as_weak();
+    let st = state.clone();
+    ui.on_hero_dot(move |i| {
+        let ui = weak.unwrap();
+        let mut st = st.borrow_mut();
+        st.hero_index = i.max(0) as usize;
+        refresh_home(&ui, &mut st);
+    });
+
+    let weak = ui.as_weak();
+    let st = state.clone();
+    ui.on_card_open(move |card| {
+        let ui = weak.unwrap();
+        let mut st = st.borrow_mut();
+        // cari item lengkap dari data yang ada
+        let provider = if card.provider == 1 { Provider::LokLok } else { Provider::MovieBox };
+        let mut found: Option<Item> = None;
+        if let Some(cat) = st.catalogs.get(&provider) {
+            found = cat
+                .hero
+                .iter()
+                .chain(cat.sections.iter().flat_map(|s| s.items.iter()))
+                .find(|i| i.id == card.id.as_str())
+                .cloned();
+        }
+        if found.is_none() {
+            found = st
+                .search_items
+                .iter()
+                .chain(st.popular_items.iter())
+                .find(|i| i.id == card.id.as_str() && i.provider == provider)
+                .cloned();
+        }
+        if found.is_none() {
+            found = st
+                .store
+                .favorites
+                .iter()
+                .chain(st.store.history.iter().map(|h| &h.item))
+                .find(|i| i.id == card.id.as_str() && i.provider == provider)
+                .cloned();
+        }
+        if found.is_none() {
+            if let Some(d) = &st.detail {
+                found = d.recommendations.iter().find(|i| i.id == card.id.as_str()).cloned();
+            }
+        }
+        let item = found.unwrap_or(Item {
+            provider,
+            id: card.id.to_string(),
+            category: card.category as i64,
+            title: card.title.to_string(),
+            year: card.year.to_string(),
+            type_label: card.tag.to_string(),
+            ..Default::default()
+        });
+        open_detail(&ui, &mut st, item);
+    });
+
+    let weak = ui.as_weak();
+    let st = state.clone();
+    ui.on_search_submit(move || {
+        let ui = weak.unwrap();
+        let query = ui.get_search_query().to_string();
+        if query.trim().is_empty() {
+            return;
+        }
+        ui.set_loading(true);
+        ui.set_search_info(format!("Mencari “{query}” di {}…", st.borrow().provider.label()).into());
+        let (tx, provider, lok) = {
+            let st = st.borrow();
+            (st.tx.clone(), st.provider, st.lok.clone())
+        };
+        std::thread::spawn(move || {
+            let result = match provider {
+                Provider::MovieBox => moviebox::search(&query),
+                Provider::LokLok => lok.search(&query),
+            };
+            let _ = tx.send(Event::Search(provider, query, result));
+        });
+    });
+
+    let weak = ui.as_weak();
+    let st = state.clone();
+    ui.on_back(move || {
+        let ui = weak.unwrap();
+        let page = ui.get_page();
+        if page == 6 {
+            ui.set_page(5);
+        } else {
+            ui.set_page(st.borrow().prev_page);
+        }
+    });
+
+    let weak = ui.as_weak();
+    let st = state.clone();
+    ui.on_retry(move || {
+        let ui = weak.unwrap();
+        load_catalog(&ui, &mut st.borrow_mut(), true);
+    });
+
+    let weak = ui.as_weak();
+    let st = state.clone();
+    ui.on_detail_play(move || {
+        let ui = weak.unwrap();
+        let mut st = st.borrow_mut();
+        let episode = st.detail.as_ref().and_then(|d| d.episodes.first().cloned());
+        start_play(&ui, &mut st, episode);
+    });
+
+    let weak = ui.as_weak();
+    let st = state.clone();
+    ui.on_episode_play(move |i| {
+        let ui = weak.unwrap();
+        let mut st = st.borrow_mut();
+        let episode = st.detail.as_ref().and_then(|d| d.episodes.get(i.max(0) as usize).cloned());
+        start_play(&ui, &mut st, episode);
+    });
+
+    let weak = ui.as_weak();
+    let st = state.clone();
+    ui.on_toggle_fav(move || {
+        let ui = weak.unwrap();
+        let mut st = st.borrow_mut();
+        if let Some(item) = st.detail.as_ref().map(|d| d.item.clone()) {
+            let now = st.store.toggle_favorite(&item);
+            ui.set_detail_is_fav(now);
+            ui.set_status(if now { "Ditambah ke Daftar Saya".into() } else { "Dihapus dari Daftar Saya".into() });
+        }
+    });
+
+    let weak = ui.as_weak();
+    let st = state.clone();
+    ui.on_login(move || {
+        let ui = weak.unwrap();
+        let email = ui.get_login_email().to_string();
+        let password = ui.get_login_password().to_string();
+        if email.trim().is_empty() || password.is_empty() {
+            ui.set_login_status("Isi email dan password LokLok dulu.".into());
+            return;
+        }
+        ui.set_loading(true);
+        ui.set_login_status("Menghubungi LokLok…".into());
+        let (tx, lok) = {
+            let st = st.borrow();
+            (st.tx.clone(), st.lok.clone())
+        };
+        std::thread::spawn(move || {
+            let result = lok.login(email.trim(), &password).map(|_| email.trim().to_string());
+            let _ = tx.send(Event::Login(result));
+        });
+    });
+
+    let weak = ui.as_weak();
+    let st = state.clone();
+    ui.on_logout(move || {
+        let ui = weak.unwrap();
+        let mut st = st.borrow_mut();
+        st.lok.set_token(None);
+        st.store.loklok_token = None;
+        st.store.loklok_email_masked = None;
+        st.store.save();
+        refresh_account(&ui, &st);
+        ui.set_login_status("Sudah keluar dari akun LokLok.".into());
+    });
+
+    let weak = ui.as_weak();
+    let st = state.clone();
+    ui.on_clear_data(move || {
+        let ui = weak.unwrap();
+        let mut st = st.borrow_mut();
+        st.store.clear_local();
+        st.lok.set_token(None);
+        refresh_account(&ui, &st);
+        refresh_library(&ui, &mut st);
+        ui.set_status("Data lokal dihapus.".into());
+    });
+
+    let weak = ui.as_weak();
+    let st = state.clone();
+    ui.on_settings_changed(move || {
+        let ui = weak.unwrap();
+        let mut st = st.borrow_mut();
+        st.store.prefs.autoplay_next = ui.get_autoplay_next();
+        st.store.prefs.remember_position = ui.get_remember_position();
+        st.store.prefs.quality = if ui.get_quality_index() == 1 { "GROOT_FD".into() } else { "GROOT_HD".into() };
+        st.store.prefs.subtitle_lang = match ui.get_subtitle_index() {
+            1 => "en".into(),
+            2 => "off".into(),
+            _ => "in_id".into(),
+        };
+        st.store.save();
+    });
+
+    let weak = ui.as_weak();
+    let st = state.clone();
+    ui.on_play_external(move || {
+        let ui = weak.unwrap();
+        let mut st = st.borrow_mut();
+        let Some(info) = st.play_info.clone() else {
+            ui.set_player_status("Stream belum siap. Tunggu sebentar lalu coba lagi.".into());
+            return;
+        };
+        // subtitle terpilih: indeks 0 = Mati, berikutnya daftar subtitle
+        let sub_idx = ui.get_player_subtitle_index();
+        let subtitle = if sub_idx > 0 {
+            info.subtitles.get((sub_idx - 1) as usize)
+        } else {
+            None
+        };
+        let (url, sub_url) = proxy::register_play(&info, subtitle);
+        let title = ui.get_player_title().to_string();
+        match launch_player(&url, sub_url.as_deref(), &title) {
+            Ok(msg) => {
+                ui.set_player_status(msg.into());
+                if let Some(item) = st.play_item.clone() {
+                    let ep_label = st
+                        .play_episode
+                        .as_ref()
+                        .map(|e| format!("S{} E{}", e.season, e.number))
+                        .unwrap_or_default();
+                    st.store.push_history(item, ep_label, 1, info.duration_secs);
+                }
+            }
+            Err(e) => ui.set_player_status(e.into()),
+        }
+    });
+
+    // ---- polling event dari thread pekerja ----
+    let timer = Timer::default();
+    let weak = ui.as_weak();
+    let st = state.clone();
+    let rx_poll = rx.clone();
+    timer.start(TimerMode::Repeated, Duration::from_millis(150), move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let events: Vec<Event> = {
+            let rx = rx_poll.lock().unwrap();
+            let mut v = Vec::new();
+            while let Ok(e) = rx.try_recv() {
+                v.push(e);
+            }
+            v
+        };
+        if events.is_empty() {
+            return;
+        }
+        let mut st = st.borrow_mut();
+        let mut poster_arrived = false;
+        for event in events {
+            match event {
+                Event::Catalog(provider, result) => {
+                    ui.set_loading(false);
+                    match result {
+                        Ok(cat) => {
+                            st.catalogs.insert(provider, cat);
+                            if provider == st.provider && ui.get_page() == 0 {
+                                refresh_home(&ui, &mut st);
+                            }
+                        }
+                        Err(e) => ui.set_error(format!("Katalog {} gagal dimuat: {}", provider.label(), e.message).into()),
+                    }
+                }
+                Event::Search(provider, query, result) => {
+                    ui.set_loading(false);
+                    match result {
+                        Ok(items) => {
+                            ui.set_search_info(
+                                format!("{} hasil untuk “{}” · {}", items.len(), query, provider.label()).into(),
+                            );
+                            st.search_items = items;
+                            let cards: Vec<CardData> = st.search_items.clone().iter().map(|i| st.card(i)).collect();
+                            ui.set_search_results(ModelRc::new(VecModel::from(cards)));
+                        }
+                        Err(e) => ui.set_search_info(format!("Pencarian gagal: {}", e.message).into()),
+                    }
+                }
+                Event::Popular(_provider, result) => {
+                    ui.set_loading(false);
+                    match result {
+                        Ok(items) => {
+                            st.popular_items = items.iter().take(10).cloned().collect();
+                            let cards: Vec<CardData> = st.popular_items.clone().iter().map(|i| st.card(i)).collect();
+                            ui.set_popular(ModelRc::new(VecModel::from(cards)));
+                        }
+                        Err(e) => ui.set_status(format!("Populer gagal dimuat: {}", e.message).into()),
+                    }
+                }
+                Event::Detail(result) => {
+                    ui.set_loading(false);
+                    match result {
+                        Ok(detail) => {
+                            let detail = *detail;
+                            ui.set_detail_title(detail.item.title.clone().into());
+                            ui.set_detail_provider(detail.item.provider.label().into());
+                            ui.set_detail_tag(detail.item.type_label.clone().into());
+                            ui.set_detail_rating(
+                                if detail.item.rating > 0.0 { format!("{:.1}", detail.item.rating).into() } else { "".into() },
+                            );
+                            ui.set_detail_meta(
+                                format!("{} · {}", detail.item.year, detail.item.genres.join(", ")).into(),
+                            );
+                            ui.set_detail_desc(detail.item.description.clone().into());
+                            ui.set_detail_is_fav(st.store.is_favorite(&detail.item));
+                            let img = st.poster_image(
+                                if detail.item.backdrop.is_empty() { &detail.item.poster } else { &detail.item.backdrop },
+                                1280,
+                            );
+                            ui.set_detail_backdrop(img);
+                            let eps: Vec<EpisodeData> = detail
+                                .episodes
+                                .iter()
+                                .map(|e| EpisodeData {
+                                    label: if detail.item.category == 1 {
+                                        format!("S{} · E{}", e.season, e.number).into()
+                                    } else {
+                                        "FILM".into()
+                                    },
+                                    title: if e.title.is_empty() {
+                                        format!("Episode {}", e.number).into()
+                                    } else {
+                                        e.title.clone().into()
+                                    },
+                                    meta: if e.duration_secs > 0 {
+                                        format!("{} mnt", e.duration_secs / 60).into()
+                                    } else {
+                                        "".into()
+                                    },
+                                })
+                                .collect();
+                            ui.set_detail_episodes(ModelRc::new(VecModel::from(eps)));
+                            let facts: Vec<FactData> = detail
+                                .facts
+                                .iter()
+                                .map(|(k, v)| FactData { k: k.clone().into(), v: v.clone().into() })
+                                .collect();
+                            ui.set_detail_facts(ModelRc::new(VecModel::from(facts)));
+                            let recs: Vec<CardData> = detail.recommendations.clone().iter().map(|i| st.card(i)).collect();
+                            ui.set_detail_recs(ModelRc::new(VecModel::from(recs)));
+                            st.detail = Some(detail);
+                        }
+                        Err(e) => ui.set_status(format!("Detail gagal dimuat: {}", e.message).into()),
+                    }
+                }
+                Event::PlayReady(result) => {
+                    ui.set_loading(false);
+                    match result {
+                        Ok(info) => {
+                            let info = *info;
+                            let mut subs: Vec<SharedString> = vec!["Mati".into()];
+                            for s in &info.subtitles {
+                                subs.push(format!("{} ({})", s.label, s.lang).into());
+                            }
+                            // pilih subtitle default sesuai preferensi
+                            let pref = st.store.prefs.subtitle_lang.clone();
+                            let mut chosen = 0;
+                            if pref != "off" {
+                                if let Some(pos) = info
+                                    .subtitles
+                                    .iter()
+                                    .position(|s| s.lang.to_lowercase().starts_with(&pref[..2.min(pref.len())]))
+                                {
+                                    chosen = pos as i32 + 1;
+                                } else if !info.subtitles.is_empty() {
+                                    chosen = 1;
+                                }
+                            }
+                            ui.set_player_subtitles(ModelRc::new(VecModel::from(subs)));
+                            ui.set_player_subtitle_index(chosen);
+                            ui.set_player_preview(info.preview_secs > 0);
+                            let mut info_text = format!(
+                                "Stream asli siap{}",
+                                if info.duration_secs > 0 {
+                                    format!(" · durasi {} mnt", info.duration_secs / 60)
+                                } else {
+                                    String::new()
+                                }
+                            );
+                            if !info.codec.is_empty() {
+                                info_text.push_str(&format!(" · codec {}", info.codec));
+                            }
+                            if info.preview_secs > 0 {
+                                info_text.push_str(&format!(" · preview {} dtk dari sumber", info.preview_secs));
+                            }
+                            ui.set_player_info(info_text.into());
+                            ui.set_player_status("Tekan Putar Sekarang untuk membuka player native.".into());
+                            st.play_info = Some(info);
+                        }
+                        Err(e) => {
+                            if e.needs_login() {
+                                ui.set_player_status(
+                                    "Playback LokLok wajib login. Buka Pengaturan → Akun LokLok, login, lalu coba lagi.".into(),
+                                );
+                            } else {
+                                ui.set_player_status(format!("Stream gagal disiapkan: {}", e.message).into());
+                            }
+                        }
+                    }
+                }
+                Event::Login(result) => {
+                    ui.set_loading(false);
+                    match result {
+                        Ok(email) => {
+                            st.store.loklok_token = st.lok.token();
+                            st.store.loklok_email_masked = Some(mask_email(&email));
+                            st.store.save();
+                            ui.set_login_password("".into());
+                            ui.set_login_status("Login berhasil. Playback LokLok aktif.".into());
+                            refresh_account(&ui, &st);
+                            // katalog LokLok dimuat ulang dengan sesi
+                            st.catalogs.remove(&Provider::LokLok);
+                        }
+                        Err(e) => ui.set_login_status(format!("Login gagal: {}", e.message).into()),
+                    }
+                }
+                Event::Poster(key, result) => {
+                    st.poster_pending.remove(&key);
+                    if let Some((w, h, bytes)) = result {
+                        let buffer = SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&bytes, w, h);
+                        st.posters.insert(key, Image::from_rgba8(buffer));
+                        poster_arrived = true;
+                    }
+                }
+                Event::SourceStatus(text) => ui.set_source_status(text.into()),
+            }
+        }
+        if poster_arrived {
+            match ui.get_page() {
+                0 => refresh_home(&ui, &mut st),
+                1 => {
+                    let cards: Vec<CardData> = st.search_items.clone().iter().map(|i| st.card(i)).collect();
+                    ui.set_search_results(ModelRc::new(VecModel::from(cards)));
+                }
+                2 => {
+                    let cards: Vec<CardData> = st.popular_items.clone().iter().map(|i| st.card(i)).collect();
+                    ui.set_popular(ModelRc::new(VecModel::from(cards)));
+                }
+                3 => refresh_library(&ui, &mut st),
+                5 => {
+                    if let Some(d) = st.detail.clone() {
+                        let img = st.poster_image(
+                            if d.item.backdrop.is_empty() { &d.item.poster } else { &d.item.backdrop },
+                            1280,
+                        );
+                        ui.set_detail_backdrop(img);
+                        let recs: Vec<CardData> = d.recommendations.iter().map(|i| st.card(i)).collect();
+                        ui.set_detail_recs(ModelRc::new(VecModel::from(recs)));
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+
+    // rotasi hero
+    let hero_timer = Timer::default();
+    let weak = ui.as_weak();
+    let st = state.clone();
+    hero_timer.start(TimerMode::Repeated, Duration::from_secs(7), move || {
+        let Some(ui) = weak.upgrade() else { return };
+        if ui.get_page() != 0 {
+            return;
+        }
+        let mut st = st.borrow_mut();
+        if let Some(cat) = st.catalogs.get(&st.provider) {
+            if cat.hero.len() > 1 {
+                st.hero_index = (st.hero_index + 1) % cat.hero.len();
+                refresh_home(&ui, &mut st);
+            }
+        }
+    });
+
+    ui.run().expect("jalankan UI");
+    drop(timer);
+    drop(hero_timer);
+}
+
+use slint::TimerMode;
+
+#[cfg(target_os = "android")]
+mod android_player {
+    pub fn open_external(url: &str, title: &str) -> Result<String, String> {
+        crate::android_intent::open_video(url, title)
+    }
+}
+
+#[cfg(target_os = "android")]
+mod android_intent {
+    use std::sync::OnceLock;
+    pub static APP: OnceLock<slint::android::AndroidApp> = OnceLock::new();
+
+    /// Buka pemutar eksternal Android lewat Intent ACTION_VIEW (JNI).
+    pub fn open_video(url: &str, title: &str) -> Result<String, String> {
+        let app = APP.get().ok_or("AndroidApp belum siap")?;
+        // SAFETY: pointer aktivitas dari android-activity, dipakai sesaat untuk JNI.
+        unsafe {
+            let vm_ptr = app.vm_as_ptr() as *mut jni::sys::JavaVM;
+            let activity_ptr = app.activity_as_ptr() as jni::sys::jobject;
+            let vm = jni::JavaVM::from_raw(vm_ptr).map_err(|e| format!("JavaVM: {e}"))?;
+            let mut env = vm.attach_current_thread().map_err(|e| format!("attach JNI: {e}"))?;
+            let activity = jni::objects::JObject::from_raw(activity_ptr);
+
+            let intent_class = env.find_class("android/content/Intent").map_err(|e| e.to_string())?;
+            let action = env.new_string("android.intent.action.VIEW").map_err(|e| e.to_string())?;
+            let intent = env
+                .new_object(&intent_class, "(Ljava/lang/String;)V", &[(&action).into()])
+                .map_err(|e| e.to_string())?;
+            let uri_class = env.find_class("android/net/Uri").map_err(|e| e.to_string())?;
+            let url_j = env.new_string(url).map_err(|e| e.to_string())?;
+            let uri = env
+                .call_static_method(&uri_class, "parse", "(Ljava/lang/String;)Landroid/net/Uri;", &[(&url_j).into()])
+                .map_err(|e| e.to_string())?
+                .l()
+                .map_err(|e| e.to_string())?;
+            let mime = env.new_string("video/*").map_err(|e| e.to_string())?;
+            env.call_method(
+                &intent,
+                "setDataAndType",
+                "(Landroid/net/Uri;Ljava/lang/String;)Landroid/content/Intent;",
+                &[(&uri).into(), (&mime).into()],
+            )
+            .map_err(|e| e.to_string())?;
+            let title_key = env.new_string("title").map_err(|e| e.to_string())?;
+            let title_j = env.new_string(title).map_err(|e| e.to_string())?;
+            let _ = env.call_method(
+                &intent,
+                "putExtra",
+                "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;",
+                &[(&title_key).into(), (&title_j).into()],
+            );
+            env.call_method(&activity, "startActivity", "(Landroid/content/Intent;)V", &[(&intent).into()])
+                .map_err(|e| format!("Tidak ada pemutar video Android yang bisa membuka stream ini: {e}"))?;
+        }
+        Ok("Membuka pemutar video Android…".into())
+    }
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+fn android_main(app: slint::android::AndroidApp) {
+    // data dir aplikasi Android
+    if let Some(path) = app.internal_data_path() {
+        std::env::set_var("ANDFLIX_DATA_DIR", path.join("andflix"));
+    }
+    let _ = android_intent::APP.set(app.clone());
+    slint::android::init(app).expect("init Slint Android");
+    run();
+}

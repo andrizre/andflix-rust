@@ -1,0 +1,20 @@
+[package]
+name = "andflix-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3", features = ["json"] }
+aes = "0.8"
+ecb = { version = "0.1", features = ["alloc"] }
+rsa = { version = "0.9", features = ["pem"] }
+rand = "0.8"
+base64 = "0.22"
+md-5 = "0.10"
+hmac = "0.12"
+sha2 = "0.10"
+url = "2"
+regex = "1"

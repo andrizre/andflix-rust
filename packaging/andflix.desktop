@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Andflix
+GenericName=Streaming Pribadi
+Comment=Film & serial dari MovieBox dan LokLok
+Exec=andflix
+Icon=andflix
+Terminal=false
+Categories=AudioVideo;Video;Player;
+StartupWMClass=andflix

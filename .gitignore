@@ -1,0 +1,13 @@
+/target
+dist/
+*.keystore
+*.jks
+.env
+.env.*
+!.env.example
+.loklok-device
+session.json
+*.apk
+*.aab
+.gradle/
+local.properties

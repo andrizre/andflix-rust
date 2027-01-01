@@ -1,0 +1,54 @@
+[package]
+name = "andflix"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Andflix — aplikasi streaming pribadi native Rust (Slint), MovieBox + LokLok"
+
+[lib]
+name = "andflix"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "andflix"
+path = "src/main.rs"
+
+[dependencies]
+andflix-core = { path = "../core" }
+slint = { version = "1.19.1", features = ["backend-android-activity-06"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+serde_json = "1"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+
+[build-dependencies]
+slint-build = "1.19.1"
+
+[package.metadata.android]
+package = "id.andflix.app"
+build_targets = ["aarch64-linux-android"]
+resources = "res"
+
+[package.metadata.android.application]
+label = "Andflix"
+icon = "@mipmap/ic_launcher"
+
+[package.metadata.android.sdk]
+min_sdk_version = 26
+target_sdk_version = 36
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.INTERNET"
+
+[[package.metadata.android.application.activity]]
+name = "android.app.NativeActivity"
+exported = true
+
+[[package.metadata.android.application.activity.meta_data]]
+name = "android.app.lib_name"
+value = "andflix"
+
+[[package.metadata.android.application.activity.intent_filter]]
+actions = ["android.intent.action.MAIN"]
+categories = ["android.intent.category.LAUNCHER"]
