@@ -1,0 +1,60 @@
+plugins { id "com.android.application" }
+
+android {
+    namespace "id.andflix.app"
+    compileSdk 36
+    buildToolsVersion "36.1.0"
+
+    defaultConfig {
+        applicationId "id.andflix.app"
+        minSdk 26
+        targetSdk 36
+        versionCode 16777480
+        versionName "0.2.0"
+        ndk { abiFilters "arm64-v8a" }
+    }
+    signingConfigs {
+        release {
+            // Keystore di luar repo, lewat env saat build rilis.
+            def ks = System.getenv("ANDFLIX_KEYSTORE")
+            if (ks) {
+                storeFile file(ks)
+                storePassword System.getenv("ANDFLIX_KEYSTORE_PASSWORD")
+                keyAlias System.getenv("ANDFLIX_KEY_ALIAS") ?: "andflix"
+                keyPassword System.getenv("ANDFLIX_KEY_PASSWORD") ?: System.getenv("ANDFLIX_KEYSTORE_PASSWORD")
+            }
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+            if (System.getenv("ANDFLIX_KEYSTORE")) signingConfig signingConfigs.release
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    packaging {
+        jniLibs { useLegacyPackaging true }
+    }
+    lint {
+        // lint-gradle tidak tersedia di repo offline VM; assemble tetap jalan.
+        checkReleaseBuilds false
+    }
+}
+
+dependencies {
+    def media3 = "1.11.2"
+    implementation "androidx.media3:media3-exoplayer:$media3"
+    implementation "androidx.media3:media3-exoplayer-dash:$media3"
+    implementation "androidx.media3:media3-exoplayer-hls:$media3"
+    implementation "androidx.media3:media3-ui:$media3"
+}
+
+// javac in-process: aman di VM yang memblokir TCP antar-proses Java.
+tasks.withType(JavaCompile).configureEach { options.fork = false }
+// Bridge jar hasil javac manual (build offline VM) bila ada.
+if (file("libs/player-bridge.jar").exists()) {
+    dependencies { implementation files("libs/player-bridge.jar") }
+}

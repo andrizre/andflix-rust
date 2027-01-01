@@ -9,6 +9,12 @@ use std::time::Duration;
 
 slint::include_modules!();
 
+/// Lebar backdrop hero/detail: Android 720 cukup (portrait), desktop 1080.
+#[cfg(target_os = "android")]
+const HERO_WIDTH: u32 = 720;
+#[cfg(not(target_os = "android"))]
+const HERO_WIDTH: u32 = 1080;
+
 enum Event {
     Catalog(Provider, Result<Catalog, ApiError>),
     Search(Provider, String, Result<Vec<Item>, ApiError>),
@@ -18,6 +24,7 @@ enum Event {
     Login(Result<String, ApiError>),
     Poster(String, Option<(u32, u32, Vec<u8>)>),
     SourceStatus(String),
+    PlayerEvent(i32, i64, i64, String),
 }
 
 struct State {
@@ -35,6 +42,10 @@ struct State {
     play_info: Option<PlayInfo>,
     posters: HashMap<String, Image>,
     poster_pending: HashSet<String>,
+    poster_dirty: bool,
+    poster_failed: HashMap<String, std::time::Instant>,
+    last_poster_refresh: Option<std::time::Instant>,
+    login_in_flight: bool,
     tx: mpsc::Sender<Event>,
 }
 
@@ -42,8 +53,23 @@ impl State {
     fn card(&mut self, item: &Item) -> CardData {
         self.card_progress(item, 0.0, "")
     }
+    fn card_prio(&mut self, item: &Item, prio: u8) -> CardData {
+        let poster = self.poster_image_prio(&item.poster, 304, prio);
+        CardData {
+            title: item.title.clone().into(),
+            year: item.year.clone().into(),
+            tag: item.type_label.clone().into(),
+            rating: if item.rating > 0.0 { format!("{:.1}", item.rating).into() } else { "".into() },
+            poster,
+            provider: if item.provider == Provider::MovieBox { 0 } else { 1 },
+            id: item.id.clone().into(),
+            category: item.category as i32,
+            progress: 0.0,
+            episode_label: "".into(),
+        }
+    }
     fn card_progress(&mut self, item: &Item, progress: f32, ep_label: &str) -> CardData {
-        let poster = self.poster_image(&item.poster, 304);
+        let poster = self.poster_image_prio(&item.poster, 304, 5);
         CardData {
             title: item.title.clone().into(),
             year: item.year.clone().into(),
@@ -58,6 +84,9 @@ impl State {
         }
     }
     fn poster_image(&mut self, url: &str, width: u32) -> Image {
+        self.poster_image_prio(url, width, 0)
+    }
+    fn poster_image_prio(&mut self, url: &str, width: u32, prio: u8) -> Image {
         if url.is_empty() {
             return Image::default();
         }
@@ -65,16 +94,27 @@ impl State {
         if let Some(img) = self.posters.get(&key) {
             return img.clone();
         }
-        if !self.poster_pending.contains(&key) {
+        let recently_failed = self
+            .poster_failed
+            .get(&key)
+            .map(|t| t.elapsed() < Duration::from_secs(60))
+            .unwrap_or(false);
+        if !recently_failed && !self.poster_pending.contains(&key) {
             self.poster_pending.insert(key.clone());
-            poster_queue().send((key.clone(), url.to_string(), width, self.tx.clone())).ok();
+            poster_enqueue(prio, key, url.to_string(), width, self.tx.clone());
         }
         Image::default()
     }
     fn sections_model(&mut self, sections: &[Section]) -> ModelRc<SectionData> {
         let mut out = Vec::new();
-        for sec in sections {
-            let cards: Vec<CardData> = sec.items.iter().map(|i| self.card(i)).collect();
+        for (si, sec) in sections.iter().enumerate() {
+            let base = if si == 0 { 1u8 } else if si == 1 { 2 } else if si < 4 { 4 } else { 9 };
+            let cards: Vec<CardData> = sec
+                .items
+                .iter()
+                .enumerate()
+                .map(|(ii, i)| self.card_prio(i, if ii < 6 { base } else { base.saturating_add(3) }))
+                .collect();
             out.push(SectionData {
                 title: sec.title.clone().into(),
                 cards: ModelRc::new(VecModel::from(cards)),
@@ -84,27 +124,75 @@ impl State {
     }
 }
 
-fn poster_queue() -> &'static mpsc::Sender<(String, String, u32, mpsc::Sender<Event>)> {
-    static QUEUE: std::sync::OnceLock<mpsc::Sender<(String, String, u32, mpsc::Sender<Event>)>> =
+struct PosterJob {
+    prio: u8,
+    seq: u64,
+    key: String,
+    url: String,
+    width: u32,
+    reply: mpsc::Sender<Event>,
+}
+impl PartialEq for PosterJob {
+    fn eq(&self, other: &Self) -> bool { self.prio == other.prio && self.seq == other.seq }
+}
+impl Eq for PosterJob {}
+impl PartialOrd for PosterJob {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> { Some(self.cmp(other)) }
+}
+impl Ord for PosterJob {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // BinaryHeap = max-heap; balik agar prio kecil + seq kecil keluar dulu
+        other.prio.cmp(&self.prio).then(other.seq.cmp(&self.seq))
+    }
+}
+
+fn poster_enqueue(prio: u8, key: String, url: String, width: u32, reply: mpsc::Sender<Event>) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let (queue, cond) = poster_queue();
+    let job = PosterJob { prio, seq: SEQ.fetch_add(1, Ordering::Relaxed), key, url, width, reply };
+    queue.lock().unwrap().push(job);
+    cond.notify_one();
+}
+
+fn poster_queue() -> &'static (Mutex<std::collections::BinaryHeap<PosterJob>>, std::sync::Condvar) {
+    static QUEUE: std::sync::OnceLock<(Mutex<std::collections::BinaryHeap<PosterJob>>, std::sync::Condvar)> =
         std::sync::OnceLock::new();
     QUEUE.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<(String, String, u32, mpsc::Sender<Event>)>();
-        let rx = Arc::new(Mutex::new(rx));
-        for _ in 0..6 {
-            let rx = rx.clone();
+        // 8 worker paralel, satu ureq Agent bersama (keep-alive koneksi CDN)
+        for _ in 0..8 {
             std::thread::spawn(move || loop {
-                let job = { rx.lock().unwrap().recv() };
-                match job {
-                    Ok((key, url, width, reply)) => {
-                        let result = fetch_poster(&url, width);
-                        let _ = reply.send(Event::Poster(key, result));
+                let job = {
+                    let (queue, cond) = poster_queue();
+                    let mut q = queue.lock().unwrap();
+                    loop {
+                        if let Some(job) = q.pop() {
+                            break job;
+                        }
+                        q = cond.wait(q).unwrap();
                     }
-                    Err(_) => break,
-                }
+                };
+                let result = fetch_poster(&job.url, job.width);
+                let _ = job.reply.send(Event::Poster(job.key, result));
             });
         }
-        tx
+        (Mutex::new(std::collections::BinaryHeap::new()), std::sync::Condvar::new())
     })
+}
+
+/// URL poster ukuran tampil dari CDN (terukur: antrean 170 MB -> ~4 MB).
+/// MovieBox aoneroom = Aliyun OSS; LokLok netpop = Qiniu. Query tak dikenal
+/// di netpop justru mengembalikan gambar lebih besar — jangan asal tambah.
+fn poster_url(url: &str, width: u32) -> String {
+    let w = width.min(1280);
+    if url.contains("aoneroom.com") {
+        let sep = if url.contains('?') { "&" } else { "?" };
+        format!("{url}{sep}x-oss-process=image/resize,w_{w}/quality,q_80/format,webp")
+    } else if url.contains("netpop.app") && !url.contains('?') {
+        format!("{url}?imageView2/2/w/{w}/format/webp/q/80")
+    } else {
+        url.to_string()
+    }
 }
 
 fn fetch_poster(url: &str, width: u32) -> Option<(u32, u32, Vec<u8>)> {
@@ -117,7 +205,7 @@ fn fetch_poster(url: &str, width: u32) -> Option<(u32, u32, Vec<u8>)> {
         url.hash(&mut h);
         format!("{:x}", h.finish())
     };
-    let cache_path = cache_dir.join(format!("{hash}.img"));
+    let cache_path = cache_dir.join(format!("{hash}-{width}.jpg"));
     let bytes = if let Ok(b) = std::fs::read(&cache_path) {
         b
     } else {
@@ -127,11 +215,16 @@ fn fetch_poster(url: &str, width: u32) -> Option<(u32, u32, Vec<u8>)> {
             "Referer".into(),
             if url.contains("netpop") { "https://www.loklok.fun/".into() } else { "https://moviebox.ph/".into() },
         );
-        let (b, _, status) = andflix_core::http::fetch_bytes(url, &headers, 30).ok()?;
+        let small = poster_url(url, width);
+        let mut got = andflix_core::http::fetch_bytes_shared(&small, &headers).ok();
+        if got.as_ref().map(|(b, _, st)| *st >= 400 || b.len() < 100).unwrap_or(true) && small != url {
+            // transform ditolak CDN: sekali fallback URL asli
+            got = andflix_core::http::fetch_bytes_shared(url, &headers).ok();
+        }
+        let (b, _, status) = got?;
         if status >= 400 || b.len() < 100 {
             return None;
         }
-        let _ = std::fs::write(&cache_path, &b);
         b
     };
     let img = match image::load_from_memory(&bytes) {
@@ -146,9 +239,45 @@ fn fetch_poster(url: &str, width: u32) -> Option<(u32, u32, Vec<u8>)> {
     } else {
         img
     };
+    // simpan hasil resize sebagai JPEG kecil di cache: kunjungan berikutnya
+    // decode gambar kecil, bukan poster asli ukuran penuh.
+    {
+        let mut buf: Vec<u8> = Vec::new();
+        let rgb = img.to_rgb8();
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 80);
+        if enc.encode_image(&rgb).is_ok() && !buf.is_empty() {
+            let _ = std::fs::write(&cache_path, &buf);
+        }
+    }
     let rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
     Some((w, h, rgba.into_raw()))
+}
+
+/// Batasi cache poster disk ~96 MB (hapus tertua dulu).
+fn prune_poster_cache() {
+    let dir = andflix_core::storage::data_dir().join("posters");
+    let Ok(rd) = std::fs::read_dir(&dir) else { return };
+    let mut files: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = Vec::new();
+    let mut total: u64 = 0;
+    for e in rd.flatten() {
+        if let Ok(m) = e.metadata() {
+            total += m.len();
+            files.push((m.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH), m.len(), e.path()));
+        }
+    }
+    if total <= 96 * 1024 * 1024 {
+        return;
+    }
+    files.sort_by_key(|f| f.0);
+    for (_, len, path) in files {
+        if total <= 96 * 1024 * 1024 {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
 }
 
 fn refresh_home(ui: &MainWindow, st: &mut State) {
@@ -176,8 +305,21 @@ fn refresh_home(ui: &MainWindow, st: &mut State) {
             ui.set_hero_tag(hero.type_label.clone().into());
             ui.set_hero_index(idx as i32);
             ui.set_hero_count(hero_items.len() as i32);
-            let img = st.poster_image(if hero.backdrop.is_empty() { &hero.poster } else { &hero.backdrop }, 1280);
+            let img = st.poster_image(if hero.backdrop.is_empty() { &hero.poster } else { &hero.backdrop }, HERO_WIDTH);
+            if std::env::var("ANDFLIX_DEBUG_POSTER").is_ok() {
+                eprintln!("[hero] idx={idx} title={} img={}x{}", hero.title, img.size().width, img.size().height);
+            }
             ui.set_hero_image(img);
+            // prefetch SATU hero berikutnya saja, prioritas di bawah kartu:
+            // prefetch semua hero memblokir worker dari poster yang terlihat.
+            if hero_items.len() > 1 {
+                let h = &hero_items[(idx + 1) % hero_items.len()];
+                let _ = st.poster_image_prio(
+                    if h.backdrop.is_empty() { &h.poster } else { &h.backdrop },
+                    HERO_WIDTH,
+                    6,
+                );
+            }
         }
         // Lanjutkan Menonton + Daftar Saya di atas katalog
         let mut sections: Vec<Section> = Vec::new();
@@ -280,7 +422,7 @@ fn open_detail(ui: &MainWindow, st: &mut State, item: Item) {
     ui.set_detail_meta(format!("{} · {}", item.year, item.genres.join(", ")).into());
     ui.set_detail_desc(item.description.clone().into());
     ui.set_detail_is_fav(st.store.is_favorite(&item));
-    let img = st.poster_image(if item.backdrop.is_empty() { &item.poster } else { &item.backdrop }, 1280);
+    let img = st.poster_image(if item.backdrop.is_empty() { &item.poster } else { &item.backdrop }, HERO_WIDTH);
     ui.set_detail_backdrop(img);
     ui.set_detail_episodes(ModelRc::new(VecModel::from(Vec::<EpisodeData>::new())));
     ui.set_detail_facts(ModelRc::new(VecModel::from(Vec::<FactData>::new())));
@@ -321,7 +463,7 @@ fn start_play(ui: &MainWindow, st: &mut State, episode: Option<Episode>) {
     );
     ui.set_player_info(format!("{} · {}", item.provider.label(), item.year).into());
     ui.set_player_preview(false);
-    let img = st.poster_image(if item.backdrop.is_empty() { &item.poster } else { &item.backdrop }, 1280);
+    let img = st.poster_image(if item.backdrop.is_empty() { &item.poster } else { &item.backdrop }, HERO_WIDTH);
     ui.set_player_backdrop(img);
     // pilihan kualitas
     let qualities: Vec<SharedString> = match item.provider {
@@ -367,24 +509,80 @@ fn start_play(ui: &MainWindow, st: &mut State, episode: Option<Episode>) {
     });
 }
 
-fn launch_player(url: &str, subtitle_url: Option<&str>, title: &str) -> Result<String, String> {
+fn launch_player(
+    url: &str,
+    subtitle_url: Option<&str>,
+    title: &str,
+    kind: &StreamKind,
+    start_secs: i64,
+    external: bool,
+    tx: mpsc::Sender<Event>,
+) -> Result<String, String> {
     #[cfg(target_os = "android")]
     {
-        let _ = (subtitle_url, title);
-        return crate::android_player::open_external(url, title);
+        if external {
+            return crate::android_player::open_external(url, title);
+        }
+        let mime = match kind {
+            StreamKind::Dash => "application/dash+xml",
+            StreamKind::Hls => "application/x-mpegURL",
+            StreamKind::Mp4 => "video/mp4",
+        };
+        return crate::android_player::play_embedded(url, mime, subtitle_url, title, start_secs * 1000);
     }
     #[cfg(not(target_os = "android"))]
     {
         // utamakan mpv, fallback ffplay
         if which("mpv") {
+            let sock = std::env::temp_dir().join(format!("andflix-mpv-{}.sock", std::process::id()));
+            let _ = std::fs::remove_file(&sock);
             let mut cmd = std::process::Command::new("mpv");
             cmd.arg(format!("--force-media-title={title}"));
+            cmd.arg(format!("--input-ipc-server={}", sock.display()));
+            if start_secs > 0 {
+                cmd.arg(format!("--start={start_secs}"));
+            }
             if let Some(sub) = subtitle_url {
                 cmd.arg(format!("--sub-file={sub}"));
             }
             cmd.arg(url);
-            cmd.spawn().map_err(|e| format!("Gagal menjalankan mpv: {e}"))?;
-            return Ok("Memutar dengan mpv. Kontrol ada di jendela mpv.".into());
+            let mut child = cmd.spawn().map_err(|e| format!("Gagal menjalankan mpv: {e}"))?;
+            // Baca posisi dari IPC mpv untuk Lanjutkan Menonton.
+            std::thread::spawn(move || {
+                use std::io::{BufRead, BufReader, Write};
+                let mut last_pos = 0i64;
+                let mut last_dur = 0i64;
+                for _ in 0..7200 {
+                    std::thread::sleep(Duration::from_secs(5));
+                    if let Ok(Some(_)) = child.try_wait() {
+                        break;
+                    }
+                    if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&sock) {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        for prop in ["time-pos", "duration"] {
+                            let _ = writeln!(stream, "{{\"command\":[\"get_property\",\"{prop}\"]}}");
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).is_ok() {
+                                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                                    if let Some(n) = v.get("data").and_then(|d| d.as_f64()) {
+                                        if prop == "time-pos" {
+                                            last_pos = n as i64;
+                                        } else {
+                                            last_dur = n as i64;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if last_pos > 0 {
+                            let _ = tx.send(Event::PlayerEvent(1, last_pos * 1000, last_dur * 1000, String::new()));
+                        }
+                    }
+                }
+                let _ = tx.send(Event::PlayerEvent(4, last_pos * 1000, last_dur * 1000, String::new()));
+            });
+            return Ok("Memutar dengan mpv. Posisi tersimpan otomatis.".into());
         }
         if which("ffplay") {
             let mut cmd = std::process::Command::new("ffplay");
@@ -407,8 +605,48 @@ fn which(name: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn refresh_poster_page(ui: &MainWindow, st: &mut State) {
+    match ui.get_page() {
+        0 => refresh_home(ui, st),
+        1 => {
+            let cards: Vec<CardData> = st.search_items.clone().iter().map(|i| st.card(i)).collect();
+            ui.set_search_results(ModelRc::new(VecModel::from(cards)));
+        }
+        2 => {
+            let cards: Vec<CardData> = st.popular_items.clone().iter().map(|i| st.card(i)).collect();
+            ui.set_popular(ModelRc::new(VecModel::from(cards)));
+        }
+        3 => refresh_library(ui, st),
+        5 => {
+            if let Some(d) = st.detail.clone() {
+                let img = st.poster_image(
+                    if d.item.backdrop.is_empty() { &d.item.poster } else { &d.item.backdrop },
+                    960,
+                );
+                ui.set_detail_backdrop(img);
+                let recs: Vec<CardData> = d.recommendations.iter().map(|i| st.card(i)).collect();
+                ui.set_detail_recs(ModelRc::new(VecModel::from(recs)));
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn run() {
     let ui = MainWindow::new().expect("buat jendela utama");
+    // QA: ANDFLIX_WINDOW=412x915 memaksa ukuran jendela logis (uji portrait mobile)
+    if let Ok(spec) = std::env::var("ANDFLIX_WINDOW") {
+        if let Some((w, h)) = spec.split_once('x') {
+            if let (Ok(w), Ok(h)) = (w.parse::<f32>(), h.parse::<f32>()) {
+                ui.window().set_size(slint::LogicalSize::new(w, h));
+            }
+        }
+    }
+    if let Ok(page) = std::env::var("ANDFLIX_PAGE") {
+        if let Ok(page) = page.parse::<i32>() {
+            ui.set_page(page);
+        }
+    }
     let store = Store::load();
     let provider = if store.prefs.provider == "loklok" { Provider::LokLok } else { Provider::MovieBox };
     let lok = Arc::new(LokLokClient::new(store.device_id.clone(), store.loklok_token.clone()));
@@ -429,6 +667,10 @@ pub fn run() {
         play_info: None,
         posters: HashMap::new(),
         poster_pending: HashSet::new(),
+        poster_dirty: false,
+        poster_failed: HashMap::new(),
+        last_poster_refresh: None,
+        login_in_flight: false,
         tx,
     }));
 
@@ -444,6 +686,7 @@ pub fn run() {
         });
         refresh_account(&ui, &st);
     }
+    std::thread::spawn(prune_poster_cache);
     load_catalog(&ui, &mut state.borrow_mut(), false);
 
     // ---- callbacks ----
@@ -650,12 +893,16 @@ pub fn run() {
         let ui = weak.unwrap();
         let email = ui.get_login_email().to_string();
         let password = ui.get_login_password().to_string();
+        if st.borrow().login_in_flight {
+            return;
+        }
         if email.trim().is_empty() || password.is_empty() {
             ui.set_login_status("Isi email dan password LokLok dulu.".into());
             return;
         }
-        ui.set_loading(true);
-        ui.set_login_status("Menghubungi LokLok…".into());
+        st.borrow_mut().login_in_flight = true;
+        ui.set_login_loading(true);
+        ui.set_login_status("Menghubungi LokLok… (maks. 20 detik)".into());
         let (tx, lok) = {
             let st = st.borrow();
             (st.tx.clone(), st.lok.clone())
@@ -709,7 +956,10 @@ pub fn run() {
 
     let weak = ui.as_weak();
     let st = state.clone();
-    ui.on_play_external(move || {
+    let play_handler = std::rc::Rc::new({
+        let weak = weak.clone();
+        let st = st.clone();
+        move |external: bool| {
         let ui = weak.unwrap();
         let mut st = st.borrow_mut();
         let Some(info) = st.play_info.clone() else {
@@ -725,7 +975,22 @@ pub fn run() {
         };
         let (url, sub_url) = proxy::register_play(&info, subtitle);
         let title = ui.get_player_title().to_string();
-        match launch_player(&url, sub_url.as_deref(), &title) {
+        let start_secs = if st.store.prefs.remember_position {
+            st.play_item
+                .as_ref()
+                .and_then(|item| {
+                    st.store
+                        .history
+                        .iter()
+                        .find(|h| h.item.fav_key() == item.fav_key())
+                        .map(|h| h.position_secs)
+                })
+                .filter(|p| *p > 10)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        match launch_player(&url, sub_url.as_deref(), &title, &info.kind, start_secs, external, st.tx.clone()) {
             Ok(msg) => {
                 ui.set_player_status(msg.into());
                 if let Some(item) = st.play_item.clone() {
@@ -739,7 +1004,13 @@ pub fn run() {
             }
             Err(e) => ui.set_player_status(e.into()),
         }
+        }
     });
+    {
+        let h = play_handler.clone();
+        ui.on_play_external(move || h(false));
+    }
+    ui.on_play_fallback(move || play_handler(true));
 
     // ---- polling event dari thread pekerja ----
     let timer = Timer::default();
@@ -748,7 +1019,7 @@ pub fn run() {
     let rx_poll = rx.clone();
     timer.start(TimerMode::Repeated, Duration::from_millis(150), move || {
         let Some(ui) = weak.upgrade() else { return };
-        let events: Vec<Event> = {
+        let mut events: Vec<Event> = {
             let rx = rx_poll.lock().unwrap();
             let mut v = Vec::new();
             while let Ok(e) = rx.try_recv() {
@@ -756,7 +1027,18 @@ pub fn run() {
             }
             v
         };
+        #[cfg(target_os = "android")]
+        events.extend(crate::android_player::drain_events());
         if events.is_empty() {
+            // refresh poster tertunda (coalescing) tetap dijalankan
+            let mut st = st.borrow_mut();
+            if st.poster_dirty
+                && st.last_poster_refresh.map(|t| t.elapsed() >= Duration::from_millis(300)).unwrap_or(true)
+            {
+                st.poster_dirty = false;
+                st.last_poster_refresh = Some(std::time::Instant::now());
+                refresh_poster_page(&ui, &mut st);
+            }
             return;
         }
         let mut st = st.borrow_mut();
@@ -764,6 +1046,9 @@ pub fn run() {
         for event in events {
             match event {
                 Event::Catalog(provider, result) => {
+                    if std::env::var("ANDFLIX_DEBUG_POSTER").is_ok() {
+                        eprintln!("[catalog] {:?} ok={}", provider, result.is_ok());
+                    }
                     ui.set_loading(false);
                     match result {
                         Ok(cat) => {
@@ -912,7 +1197,8 @@ pub fn run() {
                     }
                 }
                 Event::Login(result) => {
-                    ui.set_loading(false);
+                    st.login_in_flight = false;
+                    ui.set_login_loading(false);
                     match result {
                         Ok(email) => {
                             st.store.loklok_token = st.lok.token();
@@ -928,40 +1214,58 @@ pub fn run() {
                     }
                 }
                 Event::Poster(key, result) => {
+                    if std::env::var("ANDFLIX_DEBUG_POSTER").is_ok() {
+                        eprintln!("[poster] ok={} pending={}", result.is_some(), st.poster_pending.len());
+                    }
                     st.poster_pending.remove(&key);
+                    if result.is_none() {
+                        st.poster_failed.insert(key.clone(), std::time::Instant::now());
+                    }
                     if let Some((w, h, bytes)) = result {
                         let buffer = SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&bytes, w, h);
+                        if st.posters.len() > 180 {
+                            let drop_keys: Vec<String> = st.posters.keys().take(60).cloned().collect();
+                            for k in drop_keys {
+                                st.posters.remove(&k);
+                            }
+                        }
                         st.posters.insert(key, Image::from_rgba8(buffer));
                         poster_arrived = true;
                     }
                 }
                 Event::SourceStatus(text) => ui.set_source_status(text.into()),
+                Event::PlayerEvent(event, pos_ms, dur_ms, message) => {
+                    // 1 posisi, 2 selesai, 3 error, 4 ditutup (MainActivity.java)
+                    if let Some(item) = st.play_item.clone() {
+                        let ep_label = st
+                            .play_episode
+                            .as_ref()
+                            .map(|e| format!("S{} E{}", e.season, e.number))
+                            .unwrap_or_default();
+                        let dur = if dur_ms > 0 { dur_ms / 1000 } else { st.play_info.as_ref().map(|i| i.duration_secs).unwrap_or(0) };
+                        if pos_ms > 0 {
+                            st.store.push_history(item, ep_label, pos_ms / 1000, dur);
+                        }
+                    }
+                    match event {
+                        2 => ui.set_player_status("Selesai diputar.".into()),
+                        3 => ui.set_player_status(
+                            format!("Player error: {message}. Coba tombol Pemutar Eksternal.").into(),
+                        ),
+                        4 => ui.set_player_status("Player ditutup. Posisi tersimpan untuk Lanjutkan Menonton.".into()),
+                        _ => {}
+                    }
+                }
             }
         }
         if poster_arrived {
-            match ui.get_page() {
-                0 => refresh_home(&ui, &mut st),
-                1 => {
-                    let cards: Vec<CardData> = st.search_items.clone().iter().map(|i| st.card(i)).collect();
-                    ui.set_search_results(ModelRc::new(VecModel::from(cards)));
-                }
-                2 => {
-                    let cards: Vec<CardData> = st.popular_items.clone().iter().map(|i| st.card(i)).collect();
-                    ui.set_popular(ModelRc::new(VecModel::from(cards)));
-                }
-                3 => refresh_library(&ui, &mut st),
-                5 => {
-                    if let Some(d) = st.detail.clone() {
-                        let img = st.poster_image(
-                            if d.item.backdrop.is_empty() { &d.item.poster } else { &d.item.backdrop },
-                            1280,
-                        );
-                        ui.set_detail_backdrop(img);
-                        let recs: Vec<CardData> = d.recommendations.iter().map(|i| st.card(i)).collect();
-                        ui.set_detail_recs(ModelRc::new(VecModel::from(recs)));
-                    }
-                }
-                _ => {}
+            let due = st.last_poster_refresh.map(|t| t.elapsed() >= Duration::from_millis(300)).unwrap_or(true);
+            if !due {
+                st.poster_dirty = true;
+            } else {
+                st.poster_dirty = false;
+                st.last_poster_refresh = Some(std::time::Instant::now());
+                refresh_poster_page(&ui, &mut st);
             }
         }
     });
@@ -993,8 +1297,59 @@ use slint::TimerMode;
 
 #[cfg(target_os = "android")]
 mod android_player {
+    use std::sync::{mpsc, Mutex, OnceLock};
+
     pub fn open_external(url: &str, title: &str) -> Result<String, String> {
         crate::android_intent::open_video(url, title)
+    }
+
+    pub fn play_embedded(
+        url: &str,
+        mime: &str,
+        subtitle_url: Option<&str>,
+        title: &str,
+        start_ms: i64,
+    ) -> Result<String, String> {
+        crate::android_intent::play_embedded(url, mime, subtitle_url, title, start_ms)
+    }
+
+    fn channel() -> &'static (mpsc::Sender<crate::Event>, Mutex<mpsc::Receiver<crate::Event>>) {
+        static CH: OnceLock<(mpsc::Sender<crate::Event>, Mutex<mpsc::Receiver<crate::Event>>)> = OnceLock::new();
+        CH.get_or_init(|| {
+            let (tx, rx) = mpsc::channel();
+            (tx, Mutex::new(rx))
+        })
+    }
+
+    pub fn drain_events() -> Vec<crate::Event> {
+        let rx = channel().1.lock().unwrap();
+        let mut v = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            v.push(e);
+        }
+        v
+    }
+
+    /// Callback dari MainActivity.java (Media3) — nama simbol JNI persis.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_id_andflix_app_MainActivity_nativeOnPlayerEvent(
+        mut env: jni::JNIEnv,
+        _this: jni::objects::JObject,
+        event: jni::sys::jint,
+        position_ms: jni::sys::jlong,
+        duration_ms: jni::sys::jlong,
+        message: jni::objects::JString,
+    ) {
+        let msg: String = env
+            .get_string(&message)
+            .map(|s| s.into())
+            .unwrap_or_default();
+        let _ = channel().0.send(crate::Event::PlayerEvent(
+            event,
+            position_ms,
+            duration_ms,
+            msg,
+        ));
     }
 }
 
@@ -1002,6 +1357,46 @@ mod android_player {
 mod android_intent {
     use std::sync::OnceLock;
     pub static APP: OnceLock<slint::android::AndroidApp> = OnceLock::new();
+
+    /// Putar embedded Media3/ExoPlayer di MainActivity (overlay PlayerView).
+    pub fn play_embedded(
+        url: &str,
+        mime: &str,
+        subtitle_url: Option<&str>,
+        title: &str,
+        start_ms: i64,
+    ) -> Result<String, String> {
+        let app = APP.get().ok_or("AndroidApp belum siap")?;
+        unsafe {
+            let vm_ptr = app.vm_as_ptr() as *mut jni::sys::JavaVM;
+            let activity_ptr = app.activity_as_ptr() as jni::sys::jobject;
+            let vm = jni::JavaVM::from_raw(vm_ptr).map_err(|e| format!("JavaVM: {e}"))?;
+            let mut env = vm.attach_current_thread().map_err(|e| format!("attach JNI: {e}"))?;
+            let activity = jni::objects::JObject::from_raw(activity_ptr);
+            let url_j = env.new_string(url).map_err(|e| e.to_string())?;
+            let mime_j = env.new_string(mime).map_err(|e| e.to_string())?;
+            let sub_j = env.new_string(subtitle_url.unwrap_or("")).map_err(|e| e.to_string())?;
+            let title_j = env.new_string(title).map_err(|e| e.to_string())?;
+            env.call_method(
+                &activity,
+                "playVideo",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;J)V",
+                &[
+                    (&url_j).into(),
+                    (&mime_j).into(),
+                    (&sub_j).into(),
+                    (&title_j).into(),
+                    jni::objects::JValue::Long(start_ms),
+                ],
+            )
+            .map_err(|e| format!("Player embedded gagal dimulai: {e}"))?;
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+                return Err("Player embedded error di Android. Coba Pemutar Eksternal.".into());
+            }
+        }
+        Ok("Memutar di dalam aplikasi (Media3/ExoPlayer).".into())
+    }
 
     /// Buka pemutar eksternal Android lewat Intent ACTION_VIEW (JNI).
     pub fn open_video(url: &str, title: &str) -> Result<String, String> {

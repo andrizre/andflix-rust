@@ -44,8 +44,12 @@ Tanpa keduanya aplikasi tetap bisa menjelajah katalog, dan player menampilkan pe
 
 ## Android
 
-Pasang APK dari Release (arm64, Android 8/API 26+). Playback membuka pemutar video
-Android yang terpasang (mis. VLC/MX Player) lewat Intent dengan URL proxy lokal Andflix.
+Pasang APK dari Release (arm64, Android 8/API 26+). Video diputar **di dalam
+aplikasi** dengan AndroidX Media3/ExoPlayer (Apache-2.0, lihat `NOTICE`):
+DASH MovieBox, HLS LokLok, subtitle WebVTT, kontrol play/pause/seek/kecepatan,
+landscape fullscreen, dan posisi tersimpan untuk Lanjutkan Menonton. Tombol
+"Pemutar Eksternal" tetap ada sebagai cadangan (mis. bila perangkat tidak punya
+decoder HEVC hardware).
 
 ## Build dari source
 
@@ -56,15 +60,16 @@ cargo run -p andflix-core --example probe   # probe live tamu kedua provider
 bash packaging/build-packages.sh        # .deb/.rpm/.pkg.tar.zst/tar.gz ke dist/
 ```
 
-Android butuh NDK r27+ (Slint menyarankan r30), target `aarch64-linux-android`,
-dan `cargo-apk2` atau Gradle + cargo-ndk. Lihat `android/README.md`.
+Android: `./build-android.sh` (cargo build `.so` aarch64 + Gradle membungkus
+MainActivity + Media3). Butuh NDK r30, JDK 17, Android SDK 36. Lihat
+`android/README.md`.
 
 ## Batas yang belum teruji
 
 - Login + playback LokLok dengan akun asli (verifikasi di perangkat pemilik akun).
 - Perangkat Android nyata, Wayland, dan GPU nyata (uji VM memakai Xvfb/software).
 - Codec HEVC MovieBox bergantung player native perangkat (mpv umumnya sanggup).
-- Posisi tontonan dari player eksternal tidak terbaca kembali; riwayat mencatat judul/episode.
+- Posisi terbaca dari player embedded Android dan IPC mpv di Linux; ffplay eksternal tidak.
 - Subtitle MovieBox bergantung ketersediaan dari sumber (wrapper + fallback API mobile).
 
 ## Lisensi

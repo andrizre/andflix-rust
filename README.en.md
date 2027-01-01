@@ -43,8 +43,11 @@ Without either, catalog browsing still works and the player shows a clear messag
 
 ## Android
 
-Install the APK from Releases (arm64, Android 8/API 26+). Playback opens an installed
-Android video player (e.g. VLC/MX Player) via Intent with Andflix's local proxy URL.
+Install the APK from Releases (arm64, Android 8/API 26+). Video plays **inside
+the app** with AndroidX Media3/ExoPlayer (Apache-2.0, see `NOTICE`): MovieBox
+DASH, LokLok HLS, WebVTT subtitles, play/pause/seek/speed controls, landscape
+fullscreen, and saved positions for Continue Watching. An "External Player"
+button remains as fallback (e.g. devices without a hardware HEVC decoder).
 
 ## Building from source
 
@@ -55,15 +58,16 @@ cargo run -p andflix-core --example probe   # live guest probe of both providers
 bash packaging/build-packages.sh        # .deb/.rpm/.pkg.tar.zst/tar.gz into dist/
 ```
 
-Android needs NDK r27+ (Slint recommends r30), the `aarch64-linux-android` target,
-and `cargo-apk2` or Gradle + cargo-ndk. See `android/README.md`.
+Android: `./build-android.sh` (cargo builds the aarch64 `.so`, Gradle wraps
+MainActivity + Media3). Needs NDK r30, JDK 17, Android SDK 36. See
+`android/README.md`.
 
 ## Not yet verified
 
 - LokLok login + playback with a real account (owner-device verification).
 - Real Android devices, Wayland, and real GPUs (VM tests use Xvfb/software).
 - MovieBox HEVC depends on the device's native player (mpv usually handles it).
-- Watch position from the external player is not read back; history records title/episode.
+- Position is read back from the embedded Android player and mpv IPC on Linux; external ffplay is not.
 - MovieBox subtitles depend on source availability (wrapper + mobile API fallback).
 
 ## License

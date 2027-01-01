@@ -1,0 +1,7 @@
+Andflix — atribusi pihak ketiga
+
+- AndroidX Media3 / ExoPlayer 1.11.2 (androidx/media, Google)
+  Lisensi Apache License 2.0 — https://github.com/androidx/media
+  Dipakai sebagai pemutar video embedded di Android (DASH/HLS/MP4 + WebVTT).
+- Slint 1.19.1 — lisensi GPL-3.0 / komersial / Royalty-free (lihat crate slint).
+- Crate Rust lain mengikuti lisensi masing-masing di Cargo.lock.

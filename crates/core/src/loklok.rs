@@ -155,6 +155,10 @@ impl LokLokClient {
     }
 
     fn raw_call(&self, method: &str, path: &str, query: &[(String, String)], body: Option<&Value>, token: Option<&str>) -> ApiResult<Value> {
+        self.raw_call_agent(&self.agent, method, path, query, body, token)
+    }
+
+    fn raw_call_agent(&self, agent: &ureq::Agent, method: &str, path: &str, query: &[(String, String)], body: Option<&Value>, token: Option<&str>) -> ApiResult<Value> {
         let (headers, aeskey) = self.headers(query, body, token);
         let mut url = format!("{API_BASE}{path}");
         if !query.is_empty() {
@@ -167,7 +171,7 @@ impl LokLokClient {
         } else {
             None
         };
-        let resp = http::request(&self.agent, method, &url, &headers, body_bytes)?;
+        let resp = http::request(agent, method, &url, &headers, body_bytes)?;
         let mut payload: Value = serde_json::from_slice(&resp.body)
             .map_err(|_| ApiError::new(format!("Respons LokLok bukan JSON (HTTP {})", resp.status)))?;
         if resp.headers.get("ecy").map(|v| v.as_str()) == Some("1") {
@@ -188,7 +192,10 @@ impl LokLokClient {
 
     /// Login email+password; password hanya dipakai sesaat, tidak disimpan.
     pub fn login(&self, email: &str, password: &str) -> ApiResult<Value> {
-        let p = self.raw_call(
+        // timeout tegas 20 dtk: login tidak boleh menggantung tanpa status akhir
+        let agent = http::agent(20);
+        let p = self.raw_call_agent(
+            &agent,
             "POST",
             "/user/auth/pc/login",
             &[],

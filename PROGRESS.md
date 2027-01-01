@@ -24,3 +24,17 @@ Catatan: jangan commit keystore/.env/sesi/token/target/dist.
   apksigner v2+v3 verified, label+ikon Andflix, keystore baru di ~/workspace/tools/andflix-signing/ (chmod 600, di luar repo).
 - Belum teruji: login+playback LokLok akun asli, perangkat Android nyata, Wayland/GPU nyata, HEVC di player perangkat.
 - Repo publik https://github.com/andrizre/andflix-rust + Release v0.1.0 (7 aset terverifikasi uploaded via gh).
+
+## v0.2.0 — perbaikan Android (screenshot Rizky 1 Jan 2027)
+- [x] Layout responsif portrait (overflow Pengaturan/Populer/hero), ikon bottom nav vektor (tofu)
+- [x] Thumbnail cepat terukur (prioritas hero/row awal, paralel+keep-alive, resize, cache)
+- [x] Login LokLok timeout + status akhir jelas
+- [x] Player embedded Android Media3/ExoPlayer 1.11.2 (overlay PlayerView, JNI posisi) + Linux mpv IPC/fallback ffplay
+- [x] Rilis v0.2.0 GitHub (paket Linux + APK, keystore sama)
+
+- v0.2.0: layout portrait responsif (412x915 teruji screenshot), ikon nav vektor+label,
+  thumbnail CDN resize (antrean MovieBox 170 MB -> ~4 MB terukur), prioritas hero/kartu,
+  keep-alive, cache resize 96 MB, negative cache; login timeout 20 dtk.
+- Player Android embedded Media3 (APK 15 MB, versionCode 16777480, apksigner v2,
+  keystore sama); Linux posisi via IPC mpv. Belum teruji: playback perangkat nyata
+  Rizky (termasuk login LokLok asli), HEVC hardware HP-nya.

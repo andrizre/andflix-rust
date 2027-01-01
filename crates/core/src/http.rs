@@ -8,6 +8,8 @@ pub fn agent(timeout_secs: u64) -> ureq::Agent {
     let mut builder = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(timeout_secs)))
         .http_status_as_error(false)
+        .max_idle_connections(24)
+        .max_idle_connections_per_host(12)
         .user_agent(UA);
     // hormati proxy lingkungan (HTTPS_PROXY/HTTP_PROXY) bila ada
     if let Ok(uri) = std::env::var("HTTPS_PROXY").or_else(|_| std::env::var("https_proxy")) {
@@ -129,4 +131,14 @@ pub fn js_encode_uri_component(s: &str) -> String {
         }
     }
     out
+}
+
+/// Agent bersama untuk unduhan poster: koneksi CDN dipakai ulang (keep-alive).
+pub fn fetch_bytes_shared(url: &str, headers: &HashMap<String, String>) -> ApiResult<(Vec<u8>, String, u16)> {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    let a = AGENT.get_or_init(|| agent(20));
+    let hdrs: Vec<(String, String)> = headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let r = request(a, "GET", url, &hdrs, None)?;
+    let ctype = r.headers.get("content-type").cloned().unwrap_or_else(|| "application/octet-stream".into());
+    Ok((r.body, ctype, r.status))
 }
