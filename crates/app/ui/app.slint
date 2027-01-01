@@ -25,6 +25,11 @@ export struct FactData {
     k: string,
     v: string,
 }
+export struct CastData {
+    name: string,
+    role: string,
+    image: image,
+}
 
 global Theme {
     out property <color> bg: #050507;
@@ -316,6 +321,7 @@ export component MainWindow inherits Window {
     in property <[FactData]> detail-facts: [];
     in property <[EpisodeData]> detail-episodes: [];
     in property <[CardData]> detail-recs: [];
+    in property <[CastData]> detail-cast: [];
     in property <bool> detail-is-fav: false;
 
     in property <string> account-status: "";
@@ -408,8 +414,8 @@ export component MainWindow inherits Window {
                             clip: true;
                             background: Theme.panel;
                             Image { source: hero-image; x: 0; y: 0; width: parent.width; height: parent.height; image-fit: cover; }
-                            Rectangle { width: 100%; height: 100%; background: @linear-gradient(90deg, #050507f2 0%, #05050799 45%, #05050700 75%); }
-                            Rectangle { width: 100%; height: 100%; background: @linear-gradient(0deg, #050507 0%, #05050700 40%); }
+                            Rectangle { width: 100%; height: 100%; background: @linear-gradient(90deg, #050507cc 0%, #05050766 45%, #05050700 78%); }
+                            Rectangle { width: 100%; height: 100%; background: @linear-gradient(0deg, #050507e6 0%, #05050700 38%); }
                             ProviderSwitch {
                                 x: page-pad; y: 18px;
                                 compact: compact;
@@ -668,7 +674,7 @@ export component MainWindow inherits Window {
                             height: wide ? 520px : 420px;
                             clip: true; background: Theme.panel;
                             Image { source: detail-backdrop; x: 0; y: 0; width: parent.width; height: parent.height; image-fit: cover; }
-                            Rectangle { width: 100%; height: 100%; background: @linear-gradient(90deg, #050507f2 0%, #05050799 50%, #05050700 80%); }
+                            Rectangle { width: 100%; height: 100%; background: @linear-gradient(90deg, #050507cc 0%, #05050766 50%, #05050700 82%); }
                             Rectangle { width: 100%; height: 100%; background: @linear-gradient(0deg, #050507 0%, #05050700 45%); }
                             Rectangle {
                                 x: page-pad; y: 18px; width: 44px; height: 44px; border-radius: 22px;
@@ -719,6 +725,26 @@ export component MainWindow inherits Window {
                                         Text { text: ep.meta; color: Theme.muted; font-size: 12px; }
                                     }
                                     ep-touch := TouchArea { clicked => { root.episode-play(i); } }
+                                }
+                            }
+                        }
+                        if detail-cast.length > 0: VerticalLayout {
+                            padding-left: page-pad; padding-right: page-pad; spacing: 12px;
+                            Text { text: "Pemeran"; color: Theme.text; font-size: 20px; font-weight: 800; }
+                            ScrollView {
+                                height: 132px;
+                                HorizontalLayout {
+                                    spacing: 16px; alignment: start;
+                                    for member in detail-cast: VerticalLayout {
+                                        width: 84px; spacing: 6px; alignment: start;
+                                        Rectangle {
+                                            width: 72px; height: 72px; border-radius: 36px;
+                                            background: Theme.panel2; clip: true;
+                                            Image { source: member.image; x: 0; y: 0; width: parent.width; height: parent.height; image-fit: cover; }
+                                        }
+                                        Text { text: member.name; color: Theme.text; font-size: 12px; font-weight: 700; horizontal-alignment: center; wrap: word-wrap; max-height: 30px; overflow: elide; }
+                                        if member.role != "": Text { text: member.role; color: Theme.muted; font-size: 11px; horizontal-alignment: center; overflow: elide; }
+                                    }
                                 }
                             }
                         }

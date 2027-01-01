@@ -46,7 +46,7 @@ Without either, catalog browsing still works and the player shows a clear messag
 Install the APK from Releases (arm64, Android 8/API 26+). Video plays **inside
 the app** with AndroidX Media3/ExoPlayer (Apache-2.0, see `NOTICE`): MovieBox
 DASH, LokLok HLS, WebVTT subtitles, play/pause/seek/speed controls, landscape
-fullscreen, and saved positions for Continue Watching. An "External Player"
+fullscreen, Picture-in-Picture, audio focus, auto-resume, and saved positions for Continue Watching. The login session is excluded from Android backup/transfer (`allowBackup=false`). An "External Player"
 button remains as fallback (e.g. devices without a hardware HEVC decoder).
 
 ## Building from source

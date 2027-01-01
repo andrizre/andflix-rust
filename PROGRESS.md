@@ -38,3 +38,14 @@ Catatan: jangan commit keystore/.env/sesi/token/target/dist.
 - Player Android embedded Media3 (APK 15 MB, versionCode 16777480, apksigner v2,
   keystore sama); Linux posisi via IPC mpv. Belum teruji: playback perangkat nyata
   Rizky (termasuk login LokLok asli), HEVC hardware HP-nya.
+
+## v0.2.1 — perbaikan temuan audit Tinydroid (persetujuan eksekusi Rizky 1 Jan 2027)
+- [x] P1 allowBackup=false + dataExtractionRules + fullBackupContent (JWT sesi tidak ikut backup/transfer), terverifikasi manifest APK
+- [x] Hero backdrop terisi gambar asli (fallback poster kecil + gradien lebih ringan), screenshot portrait 412x915 + desktop
+- [x] Rekomendasi LokLok gabung likeList detail + refList + endpoint like (rec judul probe 1 -> 2); cast: starList terbukti kosong dari upstream untuk judul sampel (dump_detail), parser diperluas + section Pemeran di UI
+- [x] Player Android PiP + audio focus + auto-resume (onPause/onResume + posisi per episode, tidak menimpa resume); Linux mpv IPC tetap
+- [x] Bahasa subtitle mengikuti preferensi (diteruskan ke Media3); WAKE_LOCK dihapus dari manifest APK
+- [x] Error login/upstream Bahasa Indonesia per kode (A0400/A0230/FDLS, kode tetap disertakan)
+- [x] Uji: unit test 7/7, probe live tamu kedua provider, .deb install-jalan-copot, APK apksigner v2 + sertifikat sama dengan v0.2.0 (upgrade langsung), versionCode 16777488
+- [x] Rilis v0.2.1 GitHub (paket Linux + APK + SHA256SUMS + screenshot)
+- Belum teruji: perangkat Android nyata Rizky (PiP/audio focus/HEVC hardware), login+playback LokLok akun asli. Tinydroid tidak jalan di container VM.

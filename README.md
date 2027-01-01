@@ -47,7 +47,7 @@ Tanpa keduanya aplikasi tetap bisa menjelajah katalog, dan player menampilkan pe
 Pasang APK dari Release (arm64, Android 8/API 26+). Video diputar **di dalam
 aplikasi** dengan AndroidX Media3/ExoPlayer (Apache-2.0, lihat `NOTICE`):
 DASH MovieBox, HLS LokLok, subtitle WebVTT, kontrol play/pause/seek/kecepatan,
-landscape fullscreen, dan posisi tersimpan untuk Lanjutkan Menonton. Tombol
+landscape fullscreen, Picture-in-Picture, audio focus, auto-resume, dan posisi tersimpan untuk Lanjutkan Menonton. Sesi login tidak ikut backup/transfer Android (`allowBackup=false`). Tombol
 "Pemutar Eksternal" tetap ada sebagai cadangan (mis. bila perangkat tidak punya
 decoder HEVC hardware).
 

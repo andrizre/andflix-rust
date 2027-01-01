@@ -9,11 +9,11 @@ use std::time::Duration;
 
 slint::include_modules!();
 
-/// Lebar backdrop hero/detail: Android 720 cukup (portrait), desktop 1080.
+/// Lebar backdrop hero/detail: Android 720 cukup (portrait), desktop 960.
 #[cfg(target_os = "android")]
 const HERO_WIDTH: u32 = 720;
 #[cfg(not(target_os = "android"))]
-const HERO_WIDTH: u32 = 1080;
+const HERO_WIDTH: u32 = 960;
 
 enum Event {
     Catalog(Provider, Result<Catalog, ApiError>),
@@ -104,6 +104,22 @@ impl State {
             poster_enqueue(prio, key, url.to_string(), width, self.tx.clone());
         }
         Image::default()
+    }
+
+    /// Gambar hero/detail: backdrop asli bila sudah tiba; selama menunggu,
+    /// tampilkan poster kecil yang sudah ter-cache daripada layar hitam.
+    fn backdrop_image(&mut self, item: &Item) -> Image {
+        let backdrop_url = if item.backdrop.is_empty() { &item.poster } else { &item.backdrop };
+        let img = self.poster_image_prio(backdrop_url, HERO_WIDTH, 0);
+        if img.size().width > 0 {
+            return img;
+        }
+        // poster kartu (304) biasanya sudah tiba lebih dulu
+        let small = self.poster_image_prio(&item.poster, 304, 1);
+        if small.size().width > 0 {
+            return small;
+        }
+        img
     }
     fn sections_model(&mut self, sections: &[Section]) -> ModelRc<SectionData> {
         let mut out = Vec::new();
@@ -305,7 +321,7 @@ fn refresh_home(ui: &MainWindow, st: &mut State) {
             ui.set_hero_tag(hero.type_label.clone().into());
             ui.set_hero_index(idx as i32);
             ui.set_hero_count(hero_items.len() as i32);
-            let img = st.poster_image(if hero.backdrop.is_empty() { &hero.poster } else { &hero.backdrop }, HERO_WIDTH);
+            let img = st.backdrop_image(hero);
             if std::env::var("ANDFLIX_DEBUG_POSTER").is_ok() {
                 eprintln!("[hero] idx={idx} title={} img={}x{}", hero.title, img.size().width, img.size().height);
             }
@@ -422,11 +438,12 @@ fn open_detail(ui: &MainWindow, st: &mut State, item: Item) {
     ui.set_detail_meta(format!("{} · {}", item.year, item.genres.join(", ")).into());
     ui.set_detail_desc(item.description.clone().into());
     ui.set_detail_is_fav(st.store.is_favorite(&item));
-    let img = st.poster_image(if item.backdrop.is_empty() { &item.poster } else { &item.backdrop }, HERO_WIDTH);
+    let img = st.backdrop_image(&item);
     ui.set_detail_backdrop(img);
     ui.set_detail_episodes(ModelRc::new(VecModel::from(Vec::<EpisodeData>::new())));
     ui.set_detail_facts(ModelRc::new(VecModel::from(Vec::<FactData>::new())));
     ui.set_detail_recs(ModelRc::new(VecModel::from(Vec::<CardData>::new())));
+    ui.set_detail_cast(ModelRc::new(VecModel::from(Vec::<CastData>::new())));
     let tx = st.tx.clone();
     let lok = st.lok.clone();
     std::thread::spawn(move || {
@@ -463,7 +480,7 @@ fn start_play(ui: &MainWindow, st: &mut State, episode: Option<Episode>) {
     );
     ui.set_player_info(format!("{} · {}", item.provider.label(), item.year).into());
     ui.set_player_preview(false);
-    let img = st.poster_image(if item.backdrop.is_empty() { &item.poster } else { &item.backdrop }, HERO_WIDTH);
+    let img = st.backdrop_image(&item);
     ui.set_player_backdrop(img);
     // pilihan kualitas
     let qualities: Vec<SharedString> = match item.provider {
@@ -512,6 +529,7 @@ fn start_play(ui: &MainWindow, st: &mut State, episode: Option<Episode>) {
 fn launch_player(
     url: &str,
     subtitle_url: Option<&str>,
+    subtitle_lang: &str,
     title: &str,
     kind: &StreamKind,
     start_secs: i64,
@@ -528,7 +546,7 @@ fn launch_player(
             StreamKind::Hls => "application/x-mpegURL",
             StreamKind::Mp4 => "video/mp4",
         };
-        return crate::android_player::play_embedded(url, mime, subtitle_url, title, start_secs * 1000);
+        return crate::android_player::play_embedded(url, mime, subtitle_url, subtitle_lang, title, start_secs * 1000);
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -619,10 +637,7 @@ fn refresh_poster_page(ui: &MainWindow, st: &mut State) {
         3 => refresh_library(ui, st),
         5 => {
             if let Some(d) = st.detail.clone() {
-                let img = st.poster_image(
-                    if d.item.backdrop.is_empty() { &d.item.poster } else { &d.item.backdrop },
-                    960,
-                );
+                let img = st.backdrop_image(&d.item);
                 ui.set_detail_backdrop(img);
                 let recs: Vec<CardData> = d.recommendations.iter().map(|i| st.card(i)).collect();
                 ui.set_detail_recs(ModelRc::new(VecModel::from(recs)));
@@ -975,6 +990,25 @@ pub fn run() {
         };
         let (url, sub_url) = proxy::register_play(&info, subtitle);
         let title = ui.get_player_title().to_string();
+        // bahasa subtitle terpilih (dari preferensi Pengaturan) untuk player
+        let subtitle_lang = subtitle
+            .map(|s| {
+                let l = s.lang.to_lowercase();
+                if l.starts_with("in") || l.starts_with("id") {
+                    "id".to_string()
+                } else if l.starts_with("en") {
+                    "en".to_string()
+                } else {
+                    l.chars().take(2).collect()
+                }
+            })
+            .unwrap_or_default();
+        let ep_label = st
+            .play_episode
+            .as_ref()
+            .map(|e| format!("S{} E{}", e.season, e.number))
+            .unwrap_or_default();
+        // auto-resume: posisi episode yang sama persis, bukan episode lain
         let start_secs = if st.store.prefs.remember_position {
             st.play_item
                 .as_ref()
@@ -982,7 +1016,7 @@ pub fn run() {
                     st.store
                         .history
                         .iter()
-                        .find(|h| h.item.fav_key() == item.fav_key())
+                        .find(|h| h.item.fav_key() == item.fav_key() && h.episode_label == ep_label)
                         .map(|h| h.position_secs)
                 })
                 .filter(|p| *p > 10)
@@ -990,16 +1024,19 @@ pub fn run() {
         } else {
             0
         };
-        match launch_player(&url, sub_url.as_deref(), &title, &info.kind, start_secs, external, st.tx.clone()) {
+        match launch_player(&url, sub_url.as_deref(), &subtitle_lang, &title, &info.kind, start_secs, external, st.tx.clone()) {
             Ok(msg) => {
-                ui.set_player_status(msg.into());
+                ui.set_player_status(
+                    if start_secs > 10 {
+                        format!("{msg} Melanjutkan dari {}:{:02}.", start_secs / 60, start_secs % 60)
+                    } else {
+                        msg
+                    }
+                    .into(),
+                );
                 if let Some(item) = st.play_item.clone() {
-                    let ep_label = st
-                        .play_episode
-                        .as_ref()
-                        .map(|e| format!("S{} E{}", e.season, e.number))
-                        .unwrap_or_default();
-                    st.store.push_history(item, ep_label, 1, info.duration_secs);
+                    // jangan timpa posisi resume dengan 1 detik
+                    st.store.push_history(item, ep_label, start_secs.max(1), info.duration_secs);
                 }
             }
             Err(e) => ui.set_player_status(e.into()),
@@ -1101,10 +1138,7 @@ pub fn run() {
                             );
                             ui.set_detail_desc(detail.item.description.clone().into());
                             ui.set_detail_is_fav(st.store.is_favorite(&detail.item));
-                            let img = st.poster_image(
-                                if detail.item.backdrop.is_empty() { &detail.item.poster } else { &detail.item.backdrop },
-                                1280,
-                            );
+                            let img = st.backdrop_image(&detail.item);
                             ui.set_detail_backdrop(img);
                             let eps: Vec<EpisodeData> = detail
                                 .episodes
@@ -1136,6 +1170,16 @@ pub fn run() {
                             ui.set_detail_facts(ModelRc::new(VecModel::from(facts)));
                             let recs: Vec<CardData> = detail.recommendations.clone().iter().map(|i| st.card(i)).collect();
                             ui.set_detail_recs(ModelRc::new(VecModel::from(recs)));
+                            let cast: Vec<CastData> = detail
+                                .cast
+                                .iter()
+                                .map(|c| CastData {
+                                    name: c.name.clone().into(),
+                                    role: c.role.clone().into(),
+                                    image: st.poster_image(&c.image, 160),
+                                })
+                                .collect();
+                            ui.set_detail_cast(ModelRc::new(VecModel::from(cast)));
                             st.detail = Some(detail);
                         }
                         Err(e) => ui.set_status(format!("Detail gagal dimuat: {}", e.message).into()),
@@ -1307,10 +1351,11 @@ mod android_player {
         url: &str,
         mime: &str,
         subtitle_url: Option<&str>,
+        subtitle_lang: &str,
         title: &str,
         start_ms: i64,
     ) -> Result<String, String> {
-        crate::android_intent::play_embedded(url, mime, subtitle_url, title, start_ms)
+        crate::android_intent::play_embedded(url, mime, subtitle_url, subtitle_lang, title, start_ms)
     }
 
     fn channel() -> &'static (mpsc::Sender<crate::Event>, Mutex<mpsc::Receiver<crate::Event>>) {
@@ -1363,6 +1408,7 @@ mod android_intent {
         url: &str,
         mime: &str,
         subtitle_url: Option<&str>,
+        subtitle_lang: &str,
         title: &str,
         start_ms: i64,
     ) -> Result<String, String> {
@@ -1376,15 +1422,17 @@ mod android_intent {
             let url_j = env.new_string(url).map_err(|e| e.to_string())?;
             let mime_j = env.new_string(mime).map_err(|e| e.to_string())?;
             let sub_j = env.new_string(subtitle_url.unwrap_or("")).map_err(|e| e.to_string())?;
+            let lang_j = env.new_string(subtitle_lang).map_err(|e| e.to_string())?;
             let title_j = env.new_string(title).map_err(|e| e.to_string())?;
             env.call_method(
                 &activity,
                 "playVideo",
-                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;J)V",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;J)V",
                 &[
                     (&url_j).into(),
                     (&mime_j).into(),
                     (&sub_j).into(),
+                    (&lang_j).into(),
                     (&title_j).into(),
                     jni::objects::JValue::Long(start_ms),
                 ],

@@ -80,6 +80,28 @@ fn et(query: &[(String, String)]) -> String {
     sorted.values().filter(|v| !v.is_empty()).map(|v| v.as_str()).collect()
 }
 
+
+/// Pesan Bahasa Indonesia untuk kode error LokLok yang dikenal.
+/// Kode upstream selalu disertakan agar tidak ada info yang disembunyikan.
+pub fn loklok_error_message(code: &str, upstream_msg: &str) -> String {
+    let base = if code == "A0400" {
+        "Email atau password LokLok salah, atau formatnya tidak diterima server. Periksa lagi lalu coba masuk."
+    } else if code == "A0230" {
+        "Sesi LokLok tidak valid atau belum login. Login di Pengaturan → Akun LokLok."
+    } else if code.starts_with("FDLS") {
+        "Server LokLok sedang membatasi request (transcoding). Tunggu sebentar lalu coba lagi."
+    } else if code == "A0001" {
+        "Akun LokLok tidak ditemukan atau kredensial ditolak server."
+    } else {
+        return if upstream_msg.is_empty() {
+            format!("Error LokLok (kode {code}).")
+        } else {
+            format!("{upstream_msg} (kode {code})")
+        };
+    };
+    format!("{base} (kode {code})")
+}
+
 pub struct LokLokClient {
     pub device_id: String,
     token: Mutex<Option<String>>,
@@ -207,9 +229,15 @@ impl LokLokClient {
             self.set_token(Some(tok.to_string()));
             return Ok(d);
         }
+        let code = p.get("code").map(|c| s(c)).unwrap_or_default();
+        let upstream = p.get("msg").and_then(|m| m.as_str()).unwrap_or("");
         Err(ApiError::coded(
-            p.get("msg").and_then(|m| m.as_str()).unwrap_or("Login LokLok gagal").to_string(),
-            p.get("code").map(|c| s(c)).unwrap_or_default(),
+            if code.is_empty() {
+                if upstream.is_empty() { "Login LokLok gagal.".to_string() } else { upstream.to_string() }
+            } else {
+                loklok_error_message(&code, upstream)
+            },
+            code,
             401,
         ))
     }
@@ -252,24 +280,17 @@ impl LokLokClient {
             let outer = p.get("code").map(|c| s(c));
             let is_fdls = |c: &Option<String>| c.as_deref().map(|x| x.starts_with("FDLS")).unwrap_or(false);
             if is_fdls(&inner) || is_fdls(&outer) {
-                last_err = Some(ApiError::coded(
-                    "Server LokLok sedang membatasi request (transcoding), coba lagi sebentar.",
-                    inner.or(outer).unwrap_or_default(),
-                    429,
-                ));
+                let code = inner.or(outer).unwrap_or_default();
+                last_err = Some(ApiError::coded(loklok_error_message(&code, ""), code, 429));
                 continue;
             }
             if outer.as_deref() == Some("A0230") || inner.as_deref() == Some("A0230") {
-                return Err(ApiError::coded(
-                    "Sesi LokLok tidak valid atau belum login. Login di Pengaturan → Akun LokLok.",
-                    "A0230",
-                    401,
-                ));
+                return Err(ApiError::coded(loklok_error_message("A0230", ""), "A0230", 401));
             }
             if let Some(code) = &outer {
                 if code != "00000" && !code.is_empty() {
                     return Err(ApiError::coded(
-                        p.get("msg").and_then(|m| m.as_str()).unwrap_or("Error LokLok").to_string(),
+                        loklok_error_message(&code, p.get("msg").and_then(|m| m.as_str()).unwrap_or("")),
                         code.clone(),
                         502,
                     ));
@@ -442,18 +463,32 @@ impl LokLokClient {
             .map(|a| {
                 a.iter()
                     .map(|c| CastMember {
-                        name: first_str(c, &["localName", "name", "starName"]),
-                        role: first_str(c, &["roleName", "role"]),
-                        image: first_str(c, &["image", "avatar", "photo"]),
+                        name: first_str(c, &["localName", "name", "starName", "actorName", "englishName", "originalName"]),
+                        role: first_str(c, &["roleName", "role", "characterName", "playRole"]),
+                        image: first_str(c, &["image", "avatar", "photo", "headImg", "upImgUrl", "cover"]),
                     })
                     .filter(|c| !c.name.is_empty())
                     .collect()
             })
             .unwrap_or_default();
-        let mut recommendations = Vec::new();
-        if let Ok(like) = self.like(id, category, 20) {
-            recommendations = extract_items(&like);
+        let mut recommendations: Vec<Item> = Vec::new();
+        let mut push_recs = |items: Vec<Item>, recs: &mut Vec<Item>| {
+            for it in items {
+                if it.id != id && !recs.iter().any(|r: &Item| r.id == it.id) {
+                    recs.push(it);
+                }
+            }
+        };
+        if let Some(embedded) = data.get("likeList") {
+            push_recs(extract_items(embedded), &mut recommendations);
         }
+        if let Some(refs) = data.get("refList") {
+            push_recs(extract_items(refs), &mut recommendations);
+        }
+        if let Ok(like) = self.like(id, category, 20) {
+            push_recs(extract_items(&like), &mut recommendations);
+        }
+        recommendations.truncate(20);
         let mut facts = vec![
             ("Sumber".into(), "LokLok".into()),
             ("Tipe".into(), if category == 1 { "Serial".into() } else { "Film".into() }),
@@ -479,7 +514,7 @@ impl LokLokClient {
     pub fn play(&self, id: &str, category: i64, episode_id: &str, definition: &str) -> ApiResult<PlayInfo> {
         if !self.logged_in() {
             return Err(ApiError::coded(
-                "Playback LokLok wajib login. Login di Pengaturan → Akun LokLok.",
+                "Playback LokLok wajib login. Login di Pengaturan → Akun LokLok. (kode A0230)",
                 "A0230",
                 401,
             ));
@@ -609,7 +644,7 @@ pub fn extract_items(data: &Value) -> Vec<Item> {
                 }
             }
             Value::Object(o) => {
-                for key in ["searchResults", "results", "list", "records", "contentList", "recommendContentVOList", "items", "data"] {
+                for key in ["searchResults", "results", "list", "records", "contentList", "recommendContentVOList", "likeList", "refList", "items", "data"] {
                     if let Some(x) = o.get(key) {
                         walk(x, out, depth + 1);
                     }
@@ -743,6 +778,23 @@ mod tests {
         // AES ECB roundtrip
         let enc = aes_enc_b64("halo dunia", "0123456789abcdef");
         assert_eq!(aes_dec_b64(&enc, "0123456789abcdef").unwrap(), "halo dunia");
+    }
+    #[test]
+    fn error_messages_indonesian_with_code() {
+        assert!(loklok_error_message("A0400", "Enter at least 8 characters").contains("password"));
+        assert!(loklok_error_message("A0400", "x").contains("A0400"));
+        assert!(loklok_error_message("A0230", "").contains("belum login"));
+        assert!(loklok_error_message("FDLSxl1000128", "").contains("membatasi"));
+        assert_eq!(loklok_error_message("Z999", "Something odd"), "Something odd (kode Z999)");
+    }
+    #[test]
+    fn extract_embedded_like_list() {
+        // bentuk likeList bawaan detail (probe live 1 Jan 2027)
+        let v = json!([{"id":"28","category":1,"name":"How much do you know in your dreams?","coverVerticalUrl":"https://img.netpop.app/x.jpg","score":4.1,"year":2007}]);
+        let items = extract_items(&v);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "28");
+        assert_eq!(items[0].category, 1);
     }
     #[test]
     fn norm_lok_jump_address() {

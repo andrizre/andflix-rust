@@ -1,11 +1,19 @@
 package id.andflix.app;
 
 import android.app.NativeActivity;
+import android.app.PictureInPictureParams;
+import android.content.Context;
 import android.content.pm.ActivityInfo;
+import android.content.res.Configuration;
+import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.Rational;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
@@ -30,6 +38,9 @@ import java.util.Collections;
  * saat tidak memutar, sehingga surface Slint tidak pernah dihancurkan.
  * Semua metode publik dipanggil dari Rust lewat JNI (thread bebas);
  * pekerjaan player selalu dipindah ke main thread.
+ *
+ * v0.2.1: Picture-in-Picture, audio focus, auto-resume setelah
+ * onPause, bahasa subtitle mengikuti preferensi pengguna.
  */
 public class MainActivity extends NativeActivity {
     // Kode event untuk callback ke Rust.
@@ -45,9 +56,40 @@ public class MainActivity extends NativeActivity {
     private volatile long cachedDurationMs = 0;
     private volatile boolean cachedPlaying = false;
     private int tick = 0;
+    /** Sedang memutar sebelum onPause/kehilangan audio focus: lanjutkan sendiri. */
+    private boolean resumeWhenReady = false;
+    private AudioManager audioManager;
+    private AudioFocusRequest audioFocusRequest;
+    private boolean hasAudioFocus = false;
 
     /** Diimplementasikan di Rust (libandflix.so). */
     public native void nativeOnPlayerEvent(int event, long positionMs, long durationMs, String message);
+
+    private final AudioManager.OnAudioFocusChangeListener focusListener = change -> {
+        if (player == null) return;
+        switch (change) {
+            case AudioManager.AUDIOFOCUS_LOSS:
+                resumeWhenReady = false;
+                player.pause();
+                break;
+            case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT:
+                resumeWhenReady = player.isPlaying();
+                player.pause();
+                break;
+            case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK:
+                player.setVolume(0.25f);
+                break;
+            case AudioManager.AUDIOFOCUS_GAIN:
+                player.setVolume(1.0f);
+                if (resumeWhenReady && isVideoVisible()) {
+                    player.play();
+                    resumeWhenReady = false;
+                }
+                break;
+            default:
+                break;
+        }
+    };
 
     private final Runnable ticker = new Runnable() {
         @Override public void run() {
@@ -72,15 +114,21 @@ public class MainActivity extends NativeActivity {
         playerView.setVisibility(View.GONE);
         addContentView(playerView, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
     }
 
     private ExoPlayer ensurePlayer() {
         if (player == null) {
-            player = new ExoPlayer.Builder(this).build();
+            player = new ExoPlayer.Builder(this)
+                    .setHandleAudioBecomingNoisy(true)
+                    .build();
             playerView.setPlayer(player);
             player.addListener(new Player.Listener() {
                 @Override public void onPlaybackStateChanged(int state) {
-                    if (state == Player.STATE_ENDED) report(EV_ENDED, "");
+                    if (state == Player.STATE_ENDED) {
+                        resumeWhenReady = false;
+                        report(EV_ENDED, "");
+                    }
                 }
                 @Override public void onPlayerError(PlaybackException error) {
                     report(EV_ERROR, String.valueOf(error.getMessage()));
@@ -98,9 +146,35 @@ public class MainActivity extends NativeActivity {
         }
     }
 
-    /** Dipanggil dari Rust via JNI. mime: application/dash+xml | application/x-mpegURL | video/mp4 (boleh kosong). */
+    private void requestAudioFocus() {
+        if (audioManager == null) return;
+        AudioAttributes attrs = new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                .build();
+        audioFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(attrs)
+                .setOnAudioFocusChangeListener(focusListener, main)
+                .setWillPauseWhenDucked(false)
+                .build();
+        hasAudioFocus = audioManager.requestAudioFocus(audioFocusRequest)
+                == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+    }
+
+    private void abandonAudioFocus() {
+        if (audioManager != null && audioFocusRequest != null && hasAudioFocus) {
+            audioManager.abandonAudioFocusRequest(audioFocusRequest);
+        }
+        hasAudioFocus = false;
+    }
+
+    /**
+     * Dipanggil dari Rust via JNI.
+     * mime: application/dash+xml | application/x-mpegURL | video/mp4 (boleh kosong).
+     * subtitleLang: kode bahasa subtitle terpilih dari preferensi (mis. "id"/"en").
+     */
     public void playVideo(final String url, final String mime, final String subtitleUrl,
-                          final String title, final long startMs) {
+                          final String subtitleLang, final String title, final long startMs) {
         main.post(() -> {
             ExoPlayer p = ensurePlayer();
             MediaItem.Builder item = new MediaItem.Builder()
@@ -108,10 +182,11 @@ public class MainActivity extends NativeActivity {
                     .setMediaMetadata(new MediaMetadata.Builder().setTitle(title).build());
             if (mime != null && !mime.isEmpty()) item.setMimeType(mime);
             if (subtitleUrl != null && !subtitleUrl.isEmpty()) {
+                String lang = (subtitleLang == null || subtitleLang.isEmpty()) ? "id" : subtitleLang;
                 item.setSubtitleConfigurations(Collections.singletonList(
                         new MediaItem.SubtitleConfiguration.Builder(Uri.parse(subtitleUrl))
                                 .setMimeType(MimeTypes.TEXT_VTT)
-                                .setLanguage("id")
+                                .setLanguage(lang)
                                 .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
                                 .build()));
             }
@@ -120,6 +195,9 @@ public class MainActivity extends NativeActivity {
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
             setSystemBarsVisible(false);
+            requestAudioFocus();
+            resumeWhenReady = false;
+            p.setVolume(1.0f);
             p.setMediaItem(item.build(), Math.max(0, startMs));
             p.prepare();
             p.play();
@@ -129,18 +207,25 @@ public class MainActivity extends NativeActivity {
         });
     }
 
-    public void pauseVideo() { main.post(() -> { if (player != null) player.pause(); }); }
+    public void pauseVideo() {
+        main.post(() -> {
+            resumeWhenReady = false;
+            if (player != null) player.pause();
+        });
+    }
     public void resumeVideo() { main.post(() -> { if (player != null) player.play(); }); }
     public void seekVideo(final long ms) { main.post(() -> { if (player != null) player.seekTo(ms); }); }
 
     public void stopVideo() {
         main.post(() -> {
             report(EV_CLOSED, "");
+            resumeWhenReady = false;
             if (player != null) { player.stop(); player.clearMediaItems(); }
             playerView.setVisibility(View.GONE);
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
             setSystemBarsVisible(true);
+            abandonAudioFocus();
             main.removeCallbacks(ticker);
             cachedPlaying = false;
         });
@@ -153,7 +238,7 @@ public class MainActivity extends NativeActivity {
     public boolean isVideoVisible() { return playerView != null && playerView.getVisibility() == View.VISIBLE; }
 
     private void setSystemBarsVisible(boolean visible) {
-        if (android.os.Build.VERSION.SDK_INT >= 30) {
+        if (Build.VERSION.SDK_INT >= 30) {
             WindowInsetsController c = getWindow().getInsetsController();
             if (c != null) {
                 if (visible) c.show(WindowInsets.Type.systemBars());
@@ -170,6 +255,38 @@ public class MainActivity extends NativeActivity {
         }
     }
 
+    // ---- Picture-in-Picture ----
+    private boolean enterPipIfPlaying() {
+        if (!isVideoVisible() || player == null || !player.isPlaying()) return false;
+        if (Build.VERSION.SDK_INT < 26) return false;
+        try {
+            PictureInPictureParams.Builder b = new PictureInPictureParams.Builder()
+                    .setAspectRatio(new Rational(16, 9));
+            if (Build.VERSION.SDK_INT >= 31) b.setAutoEnterEnabled(true);
+            return enterPictureInPictureMode(b.build());
+        } catch (IllegalStateException | IllegalArgumentException e) {
+            return false;
+        }
+    }
+
+    @Override
+    public void onUserLeaveHint() {
+        super.onUserLeaveHint();
+        enterPipIfPlaying();
+    }
+
+    @Override
+    public void onPictureInPictureModeChanged(boolean isInPictureInPictureMode, Configuration newConfig) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig);
+        if (playerView != null) {
+            // Di PiP kontrol penuh tidak muat; sembunyikan, video tetap jalan.
+            playerView.setUseController(!isInPictureInPictureMode);
+        }
+        if (!isInPictureInPictureMode && isVideoVisible()) {
+            setSystemBarsVisible(false);
+        }
+    }
+
     @Override
     public void onBackPressed() {
         if (isVideoVisible()) stopVideo();
@@ -179,7 +296,10 @@ public class MainActivity extends NativeActivity {
     @Override
     protected void onPause() {
         super.onPause();
+        // Di PiP video memang harus tetap jalan; jangan pause.
+        if (Build.VERSION.SDK_INT >= 26 && isInPictureInPictureMode()) return;
         if (player != null && player.isPlaying()) {
+            resumeWhenReady = true;
             player.pause();
             cachedPositionMs = Math.max(0, player.getCurrentPosition());
             report(EV_POSITION, "");
@@ -187,8 +307,20 @@ public class MainActivity extends NativeActivity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        // Auto-resume: kembali dari background setelah onPause mem-pause.
+        if (resumeWhenReady && player != null && isVideoVisible()) {
+            requestAudioFocus();
+            player.play();
+            resumeWhenReady = false;
+        }
+    }
+
+    @Override
     protected void onDestroy() {
         main.removeCallbacks(ticker);
+        abandonAudioFocus();
         if (playerView != null) playerView.setPlayer(null);
         if (player != null) { player.release(); player = null; }
         super.onDestroy();
