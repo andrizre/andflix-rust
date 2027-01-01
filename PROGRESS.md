@@ -12,7 +12,7 @@ Tambahan: setelah build teruji, upload repo GitHub publik + Release (paket Linux
 - [x] Packaging Linux .deb/.rpm/.pkg.tar.zst/tar.gz + SHA256SUMS, uji .deb + screenshot Xvfb
 - [x] APK Android arm64 + keystore baru + apksigner
 - [x] README ID+EN
-- [ ] GitHub repo publik andrizre/andflix-rust + Release v0.1.0 + verifikasi aset
+- [x] GitHub repo publik andrizre/andflix-rust + Release v0.1.0 + verifikasi aset
 
 Catatan: jangan commit keystore/.env/sesi/token/target/dist.
 
@@ -23,3 +23,4 @@ Catatan: jangan commit keystore/.env/sesi/token/target/dist.
 - APK arm64 11M id.andflix.app versionCode 16777472 versionName 0.1.0 minSdk 26 targetSdk 36,
   apksigner v2+v3 verified, label+ikon Andflix, keystore baru di ~/workspace/tools/andflix-signing/ (chmod 600, di luar repo).
 - Belum teruji: login+playback LokLok akun asli, perangkat Android nyata, Wayland/GPU nyata, HEVC di player perangkat.
+- Repo publik https://github.com/andrizre/andflix-rust + Release v0.1.0 (7 aset terverifikasi uploaded via gh).
